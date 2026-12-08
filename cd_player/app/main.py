@@ -2,6 +2,7 @@
 """CD Player diagnostic UI and MusicBrainz disc identification."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -24,7 +25,8 @@ MUSICBRAINZ_MAX_RETRY_DELAY = 10
 _identify_lock = threading.Lock()
 _identify_cache = {}
 _last_musicbrainz_request = 0.0
-USER_AGENT = "HA-CD-Player/0.3.3 (https://github.com/5645646will/ha-cd-player)"
+TOC_READ_TIMEOUT = 30  # seconds; a USB drive can take a while to spin up
+USER_AGENT = "HA-CD-Player/0.3.4 (https://github.com/5645646will/ha-cd-player)"
 
 
 def device_status():
@@ -34,9 +36,11 @@ def device_status():
         "architecture": platform.machine(),
         "readable": False,
         "open_error": None,
+        "drive_status": None,
         "disc_present": False,
         "disc_id": None,
         "track_count": None,
+        "disc_error": None,
     }
     if result["exists"]:
         try:
@@ -48,14 +52,89 @@ def device_status():
 
         if result["readable"]:
             try:
-                disc = read_disc_toc()
+                disc = get_disc()
                 result["disc_present"] = True
                 result["disc_id"] = disc["disc_id"]
                 result["track_count"] = disc["track_count"]
-            except RuntimeError:
+            except NoDiscError:
                 # An empty drive is a normal state; the UI polls for insertion.
                 pass
+            except RuntimeError as exc:
+                # A disc is in the drive but its TOC could not be read right
+                # now (spin-up, busy drive). Do not report it as removed.
+                result["disc_present"] = True
+                result["disc_error"] = str(exc)
+            result["drive_status"] = DRIVE_STATUS_NAMES.get(_last_drive_status)
     return result
+
+
+class NoDiscError(RuntimeError):
+    """The drive reports no disc, an open tray or no audio disc."""
+
+
+# Linux CD-ROM ioctls (linux/cdrom.h).
+CDROM_MEDIA_CHANGED = 0x5325
+CDROM_DRIVE_STATUS = 0x5326
+CDSL_CURRENT = 2**31 - 1
+CDS_NO_DISC, CDS_TRAY_OPEN, CDS_DRIVE_NOT_READY, CDS_DISC_OK = 1, 2, 3, 4
+DRIVE_STATUS_NAMES = {
+    0: "no_info", CDS_NO_DISC: "no_disc", CDS_TRAY_OPEN: "tray_open",
+    CDS_DRIVE_NOT_READY: "not_ready", CDS_DISC_OK: "disc_ok",
+}
+_disc_lock = threading.Lock()
+_disc_cache = None
+_last_drive_status = None
+
+
+def read_drive_status():
+    """Return (drive status, media changed) via ioctl, or (None, True)."""
+    try:
+        fd = os.open(DEVICE, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None, True
+    try:
+        try:
+            status = fcntl.ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT)
+        except OSError:
+            return None, True
+        try:
+            changed = fcntl.ioctl(fd, CDROM_MEDIA_CHANGED, CDSL_CURRENT) == 1
+        except OSError:
+            changed = False
+        return status, changed
+    finally:
+        os.close(fd)
+
+
+def get_disc():
+    """Return the current disc's TOC, reading the drive only when needed.
+
+    The UI polls every few seconds; reading the TOC each time keeps the drive
+    busy and makes concurrent reads time out. The TOC is cached while the
+    drive reports the same disc, and drive access is serialized.
+    """
+    global _disc_cache, _last_drive_status
+    with _disc_lock:
+        status, changed = read_drive_status()
+        _last_drive_status = status
+        if status in (CDS_NO_DISC, CDS_TRAY_OPEN):
+            _disc_cache = None
+            raise NoDiscError("Aucun disque dans le lecteur.")
+        if status == CDS_DRIVE_NOT_READY:
+            if _disc_cache is not None and not changed:
+                return _disc_cache
+            raise RuntimeError("Le lecteur n'est pas encore prêt.")
+        if _disc_cache is not None and not changed and status == CDS_DISC_OK:
+            return _disc_cache
+        try:
+            _disc_cache = read_disc_toc()
+        except RuntimeError:
+            _disc_cache = None
+            if status is None:
+                # No ioctl support: cannot tell an empty drive from an error.
+                raise NoDiscError("Aucun disque lisible.")
+            raise
+        return _disc_cache
 
 
 # MusicBrainz disc IDs use offsets that include the 2-second (150-frame)
@@ -145,7 +224,7 @@ def parse_discid_musicbrainz_output(output):
 def run_tool(command):
     try:
         completed = subprocess.run(
-            command, check=True, capture_output=True, text=True, timeout=15,
+            command, check=True, capture_output=True, text=True, timeout=TOC_READ_TIMEOUT,
         )
     except FileNotFoundError:
         raise RuntimeError(f"La commande {command[0]} n'est pas installée.")
@@ -192,7 +271,7 @@ def artist_credit_to_string(credit):
 
 
 def identify_with_musicbrainz():
-    disc = read_disc_toc()
+    disc = get_disc()
     query = urllib.parse.urlencode({
         "toc": disc["toc"],
         "inc": "artists+recordings",
