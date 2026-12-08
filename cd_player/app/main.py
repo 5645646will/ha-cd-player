@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """CD Player diagnostic UI and MusicBrainz disc identification."""
 
+import base64
+import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import urllib.error
 import urllib.parse
@@ -13,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 INGRESS_PROXY_IP = "172.30.32.2"
-USER_AGENT = "HA-CD-Player/0.3.1 (https://github.com/5645646will/ha-cd-player)"
+USER_AGENT = "HA-CD-Player/0.3.2 (https://github.com/5645646will/ha-cd-player)"
 
 
 def device_status():
@@ -47,56 +50,127 @@ def device_status():
     return result
 
 
-def parse_discid_output(output):
-    """Parse cd-discid output: id, track count, offsets, lead-out."""
-    values = output.strip().split()
-    if len(values) < 4:
-        raise RuntimeError(f"Réponse cd-discid inattendue : {output.strip()}")
+# MusicBrainz disc IDs use offsets that include the 2-second (150-frame)
+# lead-in. On Enhanced CDs the trailing data session starts 11400 frames
+# after the audio session lead-out, which MusicBrainz uses as the lead-out.
+LEAD_IN_FRAMES = 150
+DATA_SESSION_GAP_FRAMES = 11400
+CD_INFO_TRACK_RE = re.compile(
+    r"^\s*(\d+):\s+\d+:\d+:\d+\s+(\d+)\s+(\S+)", re.MULTILINE
+)
 
-    disc_id = values[0]
-    try:
-        track_count = int(values[1])
-        offsets = [int(value) for value in values[2:-1]]
-        leadout = int(values[-1])
-    except ValueError as exc:
-        raise RuntimeError("Réponse cd-discid invalide : valeur numérique attendue.") from exc
 
-    if track_count < 1 or len(offsets) != track_count:
-        raise RuntimeError(
-            f"Table des matières incomplète : {track_count} piste(s) annoncée(s), "
-            f"{len(offsets)} offset(s) reçu(s)."
-        )
+def musicbrainz_disc_id(first_track, last_track, leadout, offsets):
+    """Compute a MusicBrainz disc ID (SHA-1 of the TOC, MusicBrainz base64)."""
+    frames = [leadout] + list(offsets) + [0] * (99 - len(offsets))
+    data = f"{first_track:02X}{last_track:02X}" + "".join(
+        f"{frame:08X}" for frame in frames
+    )
+    digest = hashlib.sha1(data.encode("ascii")).digest()
+    return (
+        base64.b64encode(digest).decode("ascii")
+        .replace("+", ".").replace("/", "_").replace("=", "-")
+    )
 
+
+def build_disc(first_track, offsets, leadout, source):
+    last_track = first_track + len(offsets) - 1
+    if not offsets or last_track > 99 or leadout <= offsets[-1]:
+        raise RuntimeError("Table des matières du CD incohérente.")
+    if any(b <= a for a, b in zip(offsets, offsets[1:])):
+        raise RuntimeError("Table des matières du CD incohérente (offsets).")
     return {
-        "disc_id": disc_id,
-        "first_track": 1,
-        "last_track": track_count,
-        "track_count": track_count,
+        "disc_id": musicbrainz_disc_id(first_track, last_track, leadout, offsets),
+        "first_track": first_track,
+        "last_track": last_track,
+        "track_count": len(offsets),
         "leadout": leadout,
         "offsets": offsets,
-        "toc": " ".join(map(str, [1, track_count, leadout] + offsets)),
+        "toc": " ".join(map(str, [first_track, last_track, leadout] + offsets)),
+        "source": source,
     }
 
 
-def read_disc_toc():
-    """Calculate the MusicBrainz disc ID and table of contents."""
+def parse_cd_info_output(output):
+    """Build the MusicBrainz TOC from the cd-info track list (LSN values)."""
+    tracks = []
+    leadout_lsn = None
+    for number, lsn, kind in CD_INFO_TRACK_RE.findall(output):
+        if kind == "leadout" or int(number) == 170:
+            leadout_lsn = int(lsn)
+        else:
+            tracks.append((int(number), int(lsn), kind == "audio"))
+    if not tracks or leadout_lsn is None:
+        raise RuntimeError("Aucune piste trouvée dans la sortie de cd-info.")
+
+    data_tracks_skipped = 0
+    # Enhanced CD: drop trailing data track(s), the audio session ends earlier.
+    while len(tracks) > 1 and not tracks[-1][2]:
+        leadout_lsn = tracks[-1][1] - DATA_SESSION_GAP_FRAMES
+        tracks.pop()
+        data_tracks_skipped += 1
+    if not any(is_audio for _, _, is_audio in tracks):
+        raise RuntimeError("Ce disque ne contient aucune piste audio.")
+
+    disc = build_disc(
+        tracks[0][0],
+        [lsn + LEAD_IN_FRAMES for _, lsn, _ in tracks],
+        leadout_lsn + LEAD_IN_FRAMES,
+        "cd-info",
+    )
+    disc["data_tracks_skipped"] = data_tracks_skipped
+    return disc
+
+
+def parse_discid_musicbrainz_output(output):
+    """Parse `cd-discid --musicbrainz`: track count, offsets, lead-out (frames)."""
+    values = output.strip().split()
+    try:
+        numbers = [int(value) for value in values]
+    except ValueError as exc:
+        raise RuntimeError(f"Réponse cd-discid inattendue : {output.strip()}") from exc
+    if len(numbers) < 3 or len(numbers) != numbers[0] + 2:
+        raise RuntimeError(f"Réponse cd-discid inattendue : {output.strip()}")
+    return build_disc(1, numbers[1:-1], numbers[-1], "cd-discid")
+
+
+def run_tool(command):
     try:
         completed = subprocess.run(
-            ["cd-discid", DEVICE],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
+            command, check=True, capture_output=True, text=True, timeout=15,
         )
     except FileNotFoundError:
-        raise RuntimeError("La commande cd-discid n'est pas installée.")
+        raise RuntimeError(f"La commande {command[0]} n'est pas installée.")
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or str(exc)).strip()
         raise RuntimeError(f"Impossible de lire la TOC du CD : {detail}")
     except subprocess.TimeoutExpired:
         raise RuntimeError("Délai dépassé pendant la lecture du CD.")
+    return completed.stdout
 
-    return parse_discid_output(completed.stdout)
+
+def read_disc_toc():
+    """Calculate the MusicBrainz disc ID and table of contents.
+
+    cd-info (libcdio) is preferred because it reports track types, which is
+    needed for Enhanced CDs. `cd-discid --musicbrainz` is the fallback.
+    """
+    try:
+        return parse_cd_info_output(run_tool([
+            "cd-info", "--no-header", "--no-device-info", "--no-disc-mode",
+            "--no-cddb", "--no-analyze", "--no-vcd", "--no-ioctl",
+            f"--cdrom-device={DEVICE}",
+        ]))
+    except RuntimeError as exc:
+        first_error = exc
+    try:
+        return parse_discid_musicbrainz_output(
+            run_tool(["cd-discid", "--musicbrainz", DEVICE])
+        )
+    except RuntimeError:
+        raise first_error
+
+
 def artist_credit_to_string(credit):
     """Flatten MusicBrainz artist-credit entries, including join phrases."""
     parts = []
