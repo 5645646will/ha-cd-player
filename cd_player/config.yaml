@@ -1,0 +1,23 @@
+name: "CD Audio Player"
+version: "0.1.0"
+slug: "cd_player"
+description: "USB audio CD playback and FLAC ripping for Home Assistant"
+url: "https://github.com/5645646will/ha-cd-player"
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+devices:
+  - /dev/sr0
+map:
+  - type: media
+    read_only: false
+    path: /media
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:disc
+panel_title: CD Player
+ports:
+  8099/tcp: null
