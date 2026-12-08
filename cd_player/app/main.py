@@ -18,20 +18,27 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cdaudio
+import musicassistant
 import subsonic
 
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
 
 
 def load_options():
-    options = {"subsonic_username": "", "subsonic_password": "", "paranoia": False}
+    options = {
+        "subsonic_username": "",
+        "subsonic_password": "",
+        "paranoia": False,
+        "music_assistant_url": "",
+        "music_assistant_token": "",
+    }
     try:
         with open(OPTIONS_FILE, encoding="utf-8") as handle:
             options.update(json.load(handle))
@@ -558,6 +565,62 @@ def cover_art(disc):
     return cover
 
 
+_sync_status = {"at": None, "ok": None, "message": "Pas encore de synchronisation."}
+
+
+def sync_music_assistant(reason):
+    """Ask Music Assistant to resync the Open Subsonic source."""
+    token = (OPTIONS.get("music_assistant_token") or "").strip()
+    if not token:
+        _sync_status.update(
+            at=time.time(), ok=False,
+            message="Jeton Music Assistant non configuré : synchronisation manuelle.",
+        )
+        return _sync_status
+    client = musicassistant.MusicAssistant(OPTIONS.get("music_assistant_url"), token)
+    try:
+        instances = client.sync_subsonic()
+        _sync_status.update(at=time.time(), ok=True,
+                            message=f"Synchronisation demandée ({reason}).")
+        print(f"[CD Player] Music Assistant sync started ({reason}): {instances}", flush=True)
+    except RuntimeError as exc:
+        _sync_status.update(at=time.time(), ok=False, message=str(exc))
+        print(f"[CD Player] Music Assistant sync failed: {exc}", flush=True)
+    return _sync_status
+
+
+def library_watcher():
+    """Resync Music Assistant when a disc is inserted or removed."""
+    def current_id():
+        try:
+            return get_disc()["disc_id"]
+        except NoDiscError:
+            forget_disc()
+            return None
+
+    try:
+        last = current_id()
+    except RuntimeError:
+        last = None
+    while True:
+        time.sleep(5)
+        if READER.busy:
+            continue
+        try:
+            disc_id = current_id()
+        except RuntimeError:
+            continue  # Drive busy or spinning up: try again later.
+        if disc_id == last:
+            continue
+        last = disc_id
+        if disc_id:
+            try:
+                identify_cached()  # So the sync picks up the real titles.
+            except RuntimeError as exc:
+                print(f"[CD Player] No metadata before sync: {exc}", flush=True)
+        sync_music_assistant("CD inséré" if disc_id else "CD retiré")
+
+
 def send_json(handler, payload, status=200):
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
@@ -737,6 +800,15 @@ class SubsonicHandler(BaseHTTPRequestHandler):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.client_address[0] != INGRESS_PROXY_IP:
+            self.send_error(403, "Ingress access only")
+            return
+        if self.path.rstrip("/") == "/api/sync":
+            send_json(self, sync_music_assistant("demande manuelle"))
+            return
+        self.send_error(404)
+
     def do_GET(self):
         # Keep the add-on UI accessible only through Home Assistant Ingress.
         if self.client_address[0] != INGRESS_PROXY_IP:
@@ -747,6 +819,9 @@ class Handler(BaseHTTPRequestHandler):
             status = device_status()
             status["subsonic_port"] = SUBSONIC_PORT
             status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
+            status["music_assistant_sync"] = dict(
+                _sync_status, token_set=bool(OPTIONS.get("music_assistant_token"))
+            )
             send_json(self, status)
             return
 
@@ -820,12 +895,16 @@ details{margin-top:1.5rem}
 <details id="setup"><summary>Ajouter le CD comme source dans Music Assistant</summary>
 <ol>
 <li>Dans Music Assistant : <b>Paramètres → Providers → Ajouter → Open Subsonic</b>.</li>
-<li>URL de base : <code>http://&lt;IP de Home Assistant&gt;</code>, port : <code id="port">4040</code>, chemin : vide.</li>
+<li>URL de base : <code>http://127.0.0.1</code> (Music Assistant sur le même Home Assistant), port : <code id="port">4040</code>, chemin : vide.</li>
 <li>Utilisateur et mot de passe : <span id="auth"></span></li>
-<li>Le CD apparaît comme un album : choisissez-le et vos enceintes dans Music Assistant.
-Après avoir changé de CD, lancez une synchronisation du provider pour mettre la bibliothèque à jour.</li>
+<li>Le CD apparaît comme un album : choisissez-le et vos enceintes dans Music Assistant.</li>
+<li>Pour que Music Assistant se mette à jour tout seul quand vous changez de CD :
+créez un jeton dans Music Assistant (<b>Paramètres → Profil → Jetons d'accès longue durée</b>)
+et collez-le dans l'option <code>music_assistant_token</code> de l'add-on.</li>
 </ol>
 </details>
+<p id="sync"></p>
+<button id="resync">Mettre à jour Music Assistant</button>
 <button id="identify">Identifier le CD</button>
 <details><summary>Diagnostic</summary>
 <h2>Lecteur</h2>
@@ -887,7 +966,9 @@ async function pollStatus(){
   $('port').textContent=data.subsonic_port;
   $('auth').textContent=data.subsonic_password_set
    ?'ceux des options de l’add-on.'
-   :'n’importe lesquels (aucun mot de passe défini dans les options de l’add-on).';
+   :'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
+  const sync=data.music_assistant_sync||{};
+  $('sync').textContent='Music Assistant : '+(sync.message||'');
   $('hint').textContent=data.disc_present
    ?(data.streaming?'Lecture en cours depuis Music Assistant.':'CD prêt : lancez la lecture depuis Music Assistant.')
    :'En attente d’un CD audio.';
@@ -902,6 +983,12 @@ async function pollStatus(){
  }catch(e){$('status').textContent='Erreur : '+e.message;}
 }
 button.addEventListener('click',identifyDisc);
+$('resync').addEventListener('click',async()=>{
+ $('sync').textContent='Music Assistant : demande en cours…';
+ try{const r=await fetch('./api/sync',{method:'POST'});const d=await r.json();
+  $('sync').textContent='Music Assistant : '+d.message;}
+ catch(e){$('sync').textContent='Music Assistant : '+e.message;}
+});
 pollStatus();
 setInterval(pollStatus,4000);
 </script></body></html>"""
@@ -918,4 +1005,5 @@ if __name__ == "__main__":
     threading.Thread(
         target=serve, args=(SUBSONIC_PORT, SubsonicHandler), daemon=True
     ).start()
+    threading.Thread(target=library_watcher, daemon=True).start()
     serve(PORT, Handler)

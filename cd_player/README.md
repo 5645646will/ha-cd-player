@@ -4,7 +4,7 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.4.0 makes the inserted CD a source in Music Assistant:
+Version 0.4.1 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that
@@ -25,12 +25,21 @@ Then install **CD Audio Player**.
 ## Adding the CD to Music Assistant
 
 1. In Music Assistant open **Settings → Providers → Add → Open Subsonic**.
-2. Base URL: `http://<Home Assistant IP>`, port `4040`, server path empty.
-3. Username and password: anything, unless you set `subsonic_password`
-   (and optionally `subsonic_username`) in the add-on options.
-4. The CD shows up as an album when you browse the provider. Music Assistant
-   adds it to its library at the next sync; start a sync by hand after
-   changing discs to see it there right away.
+2. Base URL: `http://127.0.0.1` when Music Assistant runs on the same Home
+   Assistant (the LAN address of the host may not work from Music Assistant).
+   Port `4040`, server path empty.
+3. Username and password: fill in both, with anything (e.g. `ma` / `ma`),
+   unless you set `subsonic_password` (and optionally `subsonic_username`) in
+   the add-on options. Empty fields make the connection fail.
+4. The CD shows up as an album. Pick it and your speakers in Music Assistant.
+
+### Keeping Music Assistant up to date when you change discs
+
+Music Assistant copies the album into its library during a provider sync. To
+have the add-on start that sync when a disc goes in or out, create a
+long-lived token in Music Assistant (**Settings → Profile**) and paste it in
+the `music_assistant_token` option. Without a token, press **Mettre à jour
+Music Assistant** on the add-on page, or sync the provider in Music Assistant.
 
 ## Options
 
@@ -38,6 +47,8 @@ Then install **CD Audio Player**.
 | --- | --- |
 | `subsonic_username` | Username Music Assistant must use. Empty = any. |
 | `subsonic_password` | Password Music Assistant must use. Empty = no password. |
+| `music_assistant_token` | Music Assistant long-lived token, used to start a sync when the disc changes. |
+| `music_assistant_url` | Music Assistant address. Empty = `http://172.30.32.1:8095` (same host). |
 | `paranoia` | Turn on cdparanoia verification. Safer on scratched discs, but may stutter during playback (default `false`). |
 
 The drive reads one place at a time: starting a new stream stops the previous one.
