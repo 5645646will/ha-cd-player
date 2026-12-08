@@ -1,0 +1,21 @@
+configuration:
+  music_assistant_player:
+    name: Lecteur Music Assistant
+    description: >-
+      Entité media_player de Music Assistant qui joue le CD,
+      par exemple media_player.salon.
+  auto_play:
+    name: Lecture automatique
+    description: Lance la lecture dès qu'un nouveau CD est inséré.
+  stream_base_url:
+    name: Adresse du flux
+    description: >-
+      Laisser vide pour utiliser l'adresse IP de Home Assistant et le port 8098.
+      À renseigner si Music Assistant ne tourne pas sur le même hôte.
+  paranoia:
+    name: Lecture vérifiée (paranoia)
+    description: >-
+      Active les vérifications de cdparanoia. Plus fiable sur un disque rayé,
+      mais la lecture peut alors saccader.
+network:
+  8098/tcp: Flux audio du CD pour Music Assistant (réseau local)

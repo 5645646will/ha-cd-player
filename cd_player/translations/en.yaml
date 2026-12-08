@@ -1,0 +1,15 @@
+configuration:
+  music_assistant_player:
+    name: Music Assistant player
+    description: Music Assistant media_player entity that plays the CD, e.g. media_player.living_room.
+  auto_play:
+    name: Auto play
+    description: Start playback as soon as a new CD is inserted.
+  stream_base_url:
+    name: Stream base URL
+    description: Leave empty to use the Home Assistant IP and port 8098. Set it if Music Assistant runs on another host.
+  paranoia:
+    name: Verified reading (paranoia)
+    description: Enables cdparanoia checks. More reliable on scratched discs, but playback may stutter.
+network:
+  8098/tcp: CD audio stream for Music Assistant (local network)
