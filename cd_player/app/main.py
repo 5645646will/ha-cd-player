@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
+INGRESS_PROXY_IP = "172.30.32.2"
 
 
 def device_status():
@@ -32,6 +33,10 @@ def device_status():
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.client_address[0] != INGRESS_PROXY_IP:
+            self.send_error(403, "Ingress access only")
+            return
+
         if self.path in ("/api/status", "/api/status/"):
             payload = json.dumps(device_status(), indent=2).encode()
             self.send_response(200)
