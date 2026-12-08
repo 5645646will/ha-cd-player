@@ -8,6 +8,8 @@ import os
 import platform
 import re
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,7 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 INGRESS_PROXY_IP = "172.30.32.2"
-USER_AGENT = "HA-CD-Player/0.3.2 (https://github.com/5645646will/ha-cd-player)"
+MUSICBRAINZ_MIN_INTERVAL = 1.1  # seconds; MusicBrainz allows 1 request/second
+MUSICBRAINZ_ATTEMPTS = 4
+MUSICBRAINZ_MAX_RETRY_DELAY = 10
+_identify_lock = threading.Lock()
+_identify_cache = {}
+_last_musicbrainz_request = 0.0
+USER_AGENT = "HA-CD-Player/0.3.3 (https://github.com/5645646will/ha-cd-player)"
 
 
 def device_status():
@@ -197,29 +205,80 @@ def identify_with_musicbrainz():
         + "?"
         + query
     )
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-    )
-
-    print(f"[CD Player] MusicBrainz URL: {url}", flush=True)
-
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            print(f"[CD Player] MusicBrainz HTTP: {response.status}", flush=True)
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return {
+    with _identify_lock:
+        cached = _identify_cache.get(disc["disc_id"])
+        if cached is not None:
+            print("[CD Player] MusicBrainz: résultat en cache.", flush=True)
+            return cached
+        print(f"[CD Player] MusicBrainz URL: {url}", flush=True)
+        data = musicbrainz_get(url)
+        if data is None:
+            result = {
                 "identified": False,
                 "message": "Aucune correspondance MusicBrainz pour ce CD.",
                 "disc": disc,
                 "releases": [],
             }
-        raise RuntimeError(f"MusicBrainz a répondu HTTP {exc.code}.")
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(f"Service MusicBrainz inaccessible : {exc}")
+        else:
+            result = build_identify_result(disc, data)
+        if result["identified"]:
+            _identify_cache[disc["disc_id"]] = result
+        return result
 
+
+def musicbrainz_get(url):
+    """GET a MusicBrainz WS/2 URL, respecting the 1 request/second rule.
+
+    MusicBrainz answers 503 when a client is rate limited or the service is
+    busy; retry a few times with backoff, honouring Retry-After.
+    Returns the decoded JSON, or None on 404.
+    """
+    global _last_musicbrainz_request
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    for attempt in range(1, MUSICBRAINZ_ATTEMPTS + 1):
+        wait = _last_musicbrainz_request + MUSICBRAINZ_MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_musicbrainz_request = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                print(f"[CD Player] MusicBrainz HTTP: {response.status}", flush=True)
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                print("[CD Player] MusicBrainz HTTP: 404", flush=True)
+                return None
+            body = ""
+            try:
+                body = exc.read(300).decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001 - diagnostics only
+                pass
+            print(
+                f"[CD Player] MusicBrainz HTTP {exc.code} "
+                f"(tentative {attempt}/{MUSICBRAINZ_ATTEMPTS}) : {body}",
+                flush=True,
+            )
+            if exc.code not in (429, 502, 503, 504) or attempt == MUSICBRAINZ_ATTEMPTS:
+                if exc.code in (429, 503):
+                    raise RuntimeError(
+                        "MusicBrainz est surchargé ou limite les requêtes "
+                        f"(HTTP {exc.code}). Réessayez dans quelques instants."
+                    )
+                raise RuntimeError(f"MusicBrainz a répondu HTTP {exc.code}.")
+            delay = 2 ** attempt
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_after and retry_after.strip().isdigit():
+                delay = int(retry_after.strip())
+            time.sleep(min(delay, MUSICBRAINZ_MAX_RETRY_DELAY))
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError(f"Service MusicBrainz inaccessible : {exc}")
+    raise RuntimeError("MusicBrainz n'a pas répondu.")
+
+
+def build_identify_result(disc, data):
     releases = []
     for release in data.get("releases", []):
         artist = artist_credit_to_string(release.get("artist-credit"))
