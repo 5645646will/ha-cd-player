@@ -36,7 +36,7 @@ class MusicBrainzTest(unittest.TestCase):
         patcher = mock.patch.object(main.time, "sleep")
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(main, "read_disc_toc", return_value=DISC)
+        patcher = mock.patch.object(main, "get_disc", return_value=DISC)
         patcher.start()
         self.addCleanup(patcher.stop)
 
