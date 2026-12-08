@@ -14,5 +14,15 @@ configuration:
     description: >-
       Active les vérifications de cdparanoia. Plus fiable sur un disque rayé,
       mais la lecture peut alors saccader.
+  music_assistant_token:
+    name: Jeton Music Assistant
+    description: >-
+      Jeton d'accès longue durée créé dans Music Assistant (Paramètres → Profil).
+      Permet à l'add-on de demander une synchronisation quand le CD change.
+  music_assistant_url:
+    name: Adresse de Music Assistant
+    description: >-
+      Laisser vide pour http://172.30.32.1:8095 (Music Assistant sur le même
+      Home Assistant). Sinon, par exemple http://192.168.1.20:8095.
 network:
   4040/tcp: Serveur Open Subsonic pour Music Assistant (réseau local)

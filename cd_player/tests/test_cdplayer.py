@@ -250,6 +250,64 @@ class OpenSubsonicClientTests(ServerTest):
         self.assertEqual(data[-2:], bytes([1, 149]))
 
 
+class MusicAssistantSyncTests(unittest.TestCase):
+    """sync_music_assistant against a fake Music Assistant /api endpoint."""
+
+    def setUp(self):
+        import json
+        from http.server import BaseHTTPRequestHandler
+        calls = self.calls = []
+
+        class FakeMA(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.headers.get("Authorization"), body["command"], body["args"]))
+                if body["command"] == "config/providers":
+                    result = [{"domain": "opensubsonic", "instance_id": "opensubsonic--abc"},
+                              {"domain": "spotify", "instance_id": "spotify--x"}]
+                else:
+                    result = None
+                data = json.dumps(result).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeMA)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        main.OPTIONS["music_assistant_url"] = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        main.OPTIONS["music_assistant_token"] = ""
+        main.OPTIONS["music_assistant_url"] = ""
+
+    def test_sync_targets_the_subsonic_provider(self):
+        main.OPTIONS["music_assistant_token"] = "tok"
+        status = main.sync_music_assistant("test")
+        self.assertTrue(status["ok"], status)
+        self.assertEqual(self.calls[0], ("Bearer tok", "config/providers",
+                                         {"provider_domain": "opensubsonic"}))
+        self.assertEqual(self.calls[1][1:], ("music/sync", {"providers": ["opensubsonic--abc"]}))
+
+    def test_no_token_means_no_call(self):
+        status = main.sync_music_assistant("test")
+        self.assertFalse(status["ok"])
+        self.assertEqual(self.calls, [])
+
+    def test_unreachable_is_reported(self):
+        main.OPTIONS["music_assistant_token"] = "tok"
+        main.OPTIONS["music_assistant_url"] = "http://127.0.0.1:1"
+        status = main.sync_music_assistant("test")
+        self.assertFalse(status["ok"])
+        self.assertIn("injoignable", status["message"])
+
+
 class TakeoverTests(unittest.TestCase):
     def test_new_stream_stops_previous(self):
         reader = cdaudio.DriveReader("/dev/null")
