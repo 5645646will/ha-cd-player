@@ -23,6 +23,9 @@ def device_status():
         "architecture": platform.machine(),
         "readable": False,
         "open_error": None,
+        "disc_present": False,
+        "disc_id": None,
+        "track_count": None,
     }
     if result["exists"]:
         try:
@@ -31,7 +34,48 @@ def device_status():
             result["readable"] = True
         except OSError as exc:
             result["open_error"] = f"{exc.__class__.__name__}: {exc}"
+
+        if result["readable"]:
+            try:
+                disc = read_disc_toc()
+                result["disc_present"] = True
+                result["disc_id"] = disc["disc_id"]
+                result["track_count"] = disc["track_count"]
+            except RuntimeError:
+                # An empty drive is a normal state; the UI polls for insertion.
+                pass
     return result
+
+
+def parse_discid_output(output):
+    """Parse cd-discid output: id, track count, offsets, lead-out."""
+    values = output.strip().split()
+    if len(values) < 4:
+        raise RuntimeError(f"Réponse cd-discid inattendue : {output.strip()}")
+
+    disc_id = values[0]
+    try:
+        track_count = int(values[1])
+        offsets = [int(value) for value in values[2:-1]]
+        leadout = int(values[-1])
+    except ValueError as exc:
+        raise RuntimeError("Réponse cd-discid invalide : valeur numérique attendue.") from exc
+
+    if track_count < 1 or len(offsets) != track_count:
+        raise RuntimeError(
+            f"Table des matières incomplète : {track_count} piste(s) annoncée(s), "
+            f"{len(offsets)} offset(s) reçu(s)."
+        )
+
+    return {
+        "disc_id": disc_id,
+        "first_track": 1,
+        "last_track": track_count,
+        "track_count": track_count,
+        "leadout": leadout,
+        "offsets": offsets,
+        "toc": " ".join(map(str, [1, track_count, leadout] + offsets)),
+    }
 
 
 def read_disc_toc():
@@ -52,28 +96,7 @@ def read_disc_toc():
     except subprocess.TimeoutExpired:
         raise RuntimeError("Délai dépassé pendant la lecture du CD.")
 
-    values = completed.stdout.strip().split()
-    if len(values) < 4:
-        raise RuntimeError(f"Réponse cd-discid inattendue : {completed.stdout.strip()}")
-
-    disc_id = values[0]
-    first_track, last_track, leadout = map(int, values[1:4])
-    offsets = [int(value) for value in values[4:]]
-    if len(offsets) != last_track - first_track + 1:
-        raise RuntimeError("La table des matières retournée est incomplète.")
-
-    toc = " ".join(map(str, [first_track, last_track, leadout] + offsets))
-    return {
-        "disc_id": disc_id,
-        "first_track": first_track,
-        "last_track": last_track,
-        "track_count": last_track - first_track + 1,
-        "leadout": leadout,
-        "offsets": offsets,
-        "toc": toc,
-    }
-
-
+    return parse_discid_output(completed.stdout)
 def artist_credit_to_string(credit):
     """Flatten MusicBrainz artist-credit entries, including join phrases."""
     parts = []
@@ -153,6 +176,10 @@ def identify_with_musicbrainz():
             "date": release.get("date"),
             "country": release.get("country"),
             "barcode": release.get("barcode"),
+            "cover_art_url": (
+                f"https://coverartarchive.org/release/{release.get('id')}/front-500"
+                if release.get("id") else None
+            ),
             "track_count": len(tracks),
             "tracks": tracks,
         })
@@ -222,8 +249,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#111827;padding:1rem;
 <h2>Lecteur</h2>
 <pre id="status">Chargement…</pre>
 <button id="identify">Identifier le CD</button>
-<h2>Résultat MusicBrainz</h2>
-<pre id="result">En attente d'une identification.</pre>
+<h2>Album détecté</h2>
+<div id="album" style="display:none;align-items:flex-start;gap:1rem;margin:1rem 0">
+<img id="cover" alt="Pochette de l'album" style="width:180px;max-width:40%;border-radius:8px">
+<div id="album-info"></div>
+</div>
+<pre id="result">En attente d'un CD audio.</pre>
 </main>
 <script>
 fetch('./api/status').then(r=>r.json()).then(v=>{
@@ -231,21 +262,63 @@ fetch('./api/status').then(r=>r.json()).then(v=>{
 }).catch(e=>{
  document.getElementById('status').textContent='Erreur : '+e;
 });
-document.getElementById('identify').addEventListener('click',async()=>{
- const output=document.getElementById('result');
- const button=document.getElementById('identify');
+const output=document.getElementById('result');
+const button=document.getElementById('identify');
+const album=document.getElementById('album');
+const cover=document.getElementById('cover');
+const albumInfo=document.getElementById('album-info');
+let lastDiscId=null;
+let identifying=false;
+
+async function identifyDisc(){
+ if(identifying)return;
+ identifying=true;
  button.disabled=true;
  output.textContent='Lecture du CD et interrogation de MusicBrainz…';
  try{
   const response=await fetch('./api/identify');
   const data=await response.json();
+  if(!response.ok)throw new Error(data.error||'Erreur d’identification');
   output.textContent=JSON.stringify(data,null,2);
+  const release=(data.releases||[])[0];
+  if(release){
+   albumInfo.textContent=[release.title,release.artist,release.date,release.country].filter(Boolean).join(' — ');
+   if(release.cover_art_url){
+    cover.onload=()=>{album.style.display='flex';};
+    cover.onerror=()=>{album.style.display='none';};
+    cover.src=release.cover_art_url;
+   }
+  }else{
+   album.style.display='none';
+  }
  }catch(e){
-  output.textContent='Erreur : '+e;
+  output.textContent='Erreur : '+e.message;
  }finally{
+  identifying=false;
   button.disabled=false;
  }
-});
+}
+
+async function pollStatus(){
+ try{
+  const response=await fetch('./api/status',{cache:'no-store'});
+  const data=await response.json();
+  document.getElementById('status').textContent=JSON.stringify(data,null,2);
+  if(data.disc_present&&data.disc_id&&data.disc_id!==lastDiscId){
+   lastDiscId=data.disc_id;
+   identifyDisc();
+  }else if(!data.disc_present){
+   lastDiscId=null;
+   album.style.display='none';
+   output.textContent='En attente d’un CD audio.';
+  }
+ }catch(e){
+  document.getElementById('status').textContent='Erreur : '+e.message;
+ }
+}
+button.addEventListener('click',identifyDisc);
+pollStatus();
+setInterval(pollStatus,4000);
 </script></body></html>""".encode("utf-8")
 
         self.send_response(200)
