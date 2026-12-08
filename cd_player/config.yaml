@@ -15,22 +15,18 @@ map:
   - type: media
     read_only: false
     path: /media
-homeassistant_api: true
-hassio_api: true
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:disc
 panel_title: CD Player
 ports:
   8099/tcp: null
-  8098/tcp: 8098
+  4040/tcp: 4040
 options:
-  music_assistant_player: ""
-  auto_play: false
-  stream_base_url: ""
+  subsonic_username: ""
+  subsonic_password: ""
   paranoia: false
 schema:
-  music_assistant_player: str?
-  auto_play: bool
-  stream_base_url: url?
+  subsonic_username: str?
+  subsonic_password: password?
   paranoia: bool

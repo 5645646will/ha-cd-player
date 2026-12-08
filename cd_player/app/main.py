@@ -17,22 +17,39 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cdaudio
-import homeassistant
+import subsonic
 
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
-STREAM_PORT = int(os.environ.get("STREAM_PORT", "8098"))
+SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
 VERSION = "0.4.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
-OPTIONS = homeassistant.load_options()
+OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
+
+
+def load_options():
+    options = {"subsonic_username": "", "subsonic_password": "", "paranoia": False}
+    try:
+        with open(OPTIONS_FILE, encoding="utf-8") as handle:
+            options.update(json.load(handle))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        print(f"[CD Player] Cannot read {OPTIONS_FILE}: {exc}", flush=True)
+    return options
+
+
+OPTIONS = load_options()
 READER = cdaudio.DriveReader(DEVICE, paranoia=bool(OPTIONS.get("paranoia")))
 
 # Everything we know about the inserted disc, keyed by its disc id, so that
 # the drive is not queried again while it is busy streaming audio.
 _disc_lock = threading.Lock()
-_disc_cache = {"disc_id": None, "toc": None, "tracks": None, "identity": None}
+_disc_cache = {"disc_id": None, "toc": None, "tracks": None, "identity": None,
+               "identity_at": 0.0, "cover": None}
+IDENTIFY_RETRY_SECONDS = 600
 
 MUSICBRAINZ_MIN_INTERVAL = 1.1  # seconds; MusicBrainz allows 1 request/second
 MUSICBRAINZ_ATTEMPTS = 4
@@ -203,7 +220,8 @@ def read_disc_toc():
 
 def forget_disc():
     with _disc_lock:
-        _disc_cache.update(disc_id=None, toc=None, tracks=None, identity=None)
+        _disc_cache.update(disc_id=None, toc=None, tracks=None, identity=None,
+                           identity_at=0.0, cover=None)
 
 
 def current_disc(use_cache_only=False):
@@ -221,7 +239,7 @@ def current_disc(use_cache_only=False):
     tracks = cdaudio.read_tracks(DEVICE)
     with _disc_lock:
         if _disc_cache["disc_id"] != toc["disc_id"]:
-            _disc_cache.update(identity=None)
+            _disc_cache.update(identity=None, identity_at=0.0, cover=None)
         _disc_cache.update(disc_id=toc["disc_id"], toc=toc, tracks=tracks)
         return dict(_disc_cache)
 
@@ -381,23 +399,43 @@ def build_identify_result(disc, data):
 
 
 def identify_cached():
-    """MusicBrainz identification, looked up once per disc."""
+    """MusicBrainz identification, looked up once per disc.
+
+    An unknown disc is looked up again after IDENTIFY_RETRY_SECONDS, so that
+    Music Assistant's many API calls don't each wait on MusicBrainz.
+    """
     disc = current_disc()
-    if disc["identity"] is not None:
-        return disc["identity"]
-    # Only identified results are kept, like the MusicBrainz cache, so an
-    # unknown disc is looked up again on the next request.
+    identity = disc["identity"]
+    if identity is not None and (
+        identity.get("identified")
+        or time.time() - disc["identity_at"] < IDENTIFY_RETRY_SECONDS
+    ):
+        return identity
     identity = identify_with_musicbrainz()
-    if identity.get("identified"):  # Same rule as the MusicBrainz cache.
-        with _disc_lock:
-            if _disc_cache["disc_id"] == disc["disc_id"]:
-                _disc_cache["identity"] = identity
+    with _disc_lock:
+        if _disc_cache["disc_id"] == disc["disc_id"]:
+            _disc_cache.update(identity=identity, identity_at=time.time())
     return identity
+
+
+def release_of(disc):
+    return ((disc.get("identity") or {}).get("releases") or [None])[0]
+
+
+def album_metadata(disc):
+    release = release_of(disc) or {}
+    return {
+        "album": release.get("title"),
+        "artist": release.get("artist"),
+        "date": release.get("date"),
+        "release_id": release.get("id"),
+        "cover_art_url": release.get("cover_art_url"),
+    }
 
 
 def track_metadata(disc, number):
     """Title/artist/album for a track from the cached MusicBrainz result."""
-    release = ((disc.get("identity") or {}).get("releases") or [None])[0]
+    release = release_of(disc)
     meta = {"title": f"Piste {number}", "artist": None, "album": "CD audio"}
     if not release:
         return meta
@@ -407,68 +445,37 @@ def track_metadata(disc, number):
         if str(track.get("position")) == str(number):
             meta["title"] = track.get("title") or meta["title"]
             meta["artist"] = track.get("artist") or meta["artist"]
-    meta["cover_art_url"] = release.get("cover_art_url")
     return meta
 
 
-def track_urls(disc, base_url):
-    # The disc id in the URL keeps Music Assistant from reusing metadata it
-    # cached for the same track number of a previous disc.
-    disc_id = urllib.parse.quote(disc["disc_id"], safe="")
-    return [
-        f"{base_url}/cd/track/{track['number']}.wav?disc={disc_id}"
-        for track in disc["tracks"]
-    ]
-
-
-def play_disc(first_track=None):
-    """Send the inserted disc to the configured Music Assistant player."""
-    player = (OPTIONS.get("music_assistant_player") or "").strip()
-    if not player:
-        raise RuntimeError(
-            "Aucun lecteur Music Assistant configuré "
-            "(option music_assistant_player de l'add-on)."
-        )
+def disc_with_identity():
+    """Current disc with MusicBrainz metadata when it can be had."""
     try:
-        identify_cached()  # Track titles in the WAV tags, best effort.
+        if not READER.busy:
+            identify_cached()
     except RuntimeError as exc:
-        print(f"[CD Player] Playing without metadata: {exc}", flush=True)
-    disc = current_disc()
-    urls = track_urls(disc, homeassistant.stream_base_url(OPTIONS, STREAM_PORT))
-    numbers = [track["number"] for track in disc["tracks"]]
-    if first_track is not None:
-        if first_track not in numbers:
-            raise RuntimeError(f"La piste {first_track} n'existe pas sur ce CD.")
-        urls = urls[numbers.index(first_track):]
-    print(f"[CD Player] Playing {len(urls)} track(s) on {player}: {urls[0]}", flush=True)
-    homeassistant.play_on_music_assistant(player, urls)
-    return {"player": player, "tracks": len(urls), "first_url": urls[0]}
+        print(f"[CD Player] No metadata: {exc}", flush=True)
+    return current_disc()
 
 
-def auto_play_watcher():
-    """Start playback on the configured player when a new disc is inserted."""
-    # A disc already in the drive when the add-on starts (e.g. after a
-    # reboot) is not played automatically.
+def cover_art(disc):
+    """Front cover bytes from the Cover Art Archive, cached per disc."""
+    if disc.get("cover"):
+        return disc["cover"]
+    url = album_metadata(disc).get("cover_art_url")
+    if not url:
+        return None
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        last_disc = read_disc_toc()["disc_id"]
-    except RuntimeError:
-        last_disc = None
-    while True:
-        time.sleep(5)
-        if READER.busy:
-            continue
-        try:
-            disc_id = read_disc_toc()["disc_id"]
-        except RuntimeError:
-            last_disc = None
-            continue
-        if disc_id == last_disc:
-            continue
-        last_disc = disc_id
-        try:
-            play_disc()
-        except Exception as exc:
-            print(f"[CD Player] Auto play failed: {exc}", flush=True)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            cover = (response.headers.get("Content-Type", "image/jpeg"), response.read())
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"[CD Player] Cover art unavailable: {exc}", flush=True)
+        return None
+    with _disc_lock:
+        if _disc_cache["disc_id"] == disc["disc_id"]:
+            _disc_cache["cover"] = cover
+    return cover
 
 
 def send_json(handler, payload, status=200):
@@ -480,18 +487,8 @@ def send_json(handler, payload, status=200):
     handler.wfile.write(body)
 
 
-def read_json_body(handler):
-    length = int(handler.headers.get("Content-Length") or 0)
-    if not length:
-        return {}
-    try:
-        return json.loads(handler.rfile.read(min(length, 65536)).decode("utf-8"))
-    except ValueError:
-        return {}
-
-
 def is_local_client(address):
-    """Stream port: only loopback, the Docker networks and the private LAN."""
+    """Subsonic port: only loopback, the Docker networks and the private LAN."""
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -501,79 +498,102 @@ def is_local_client(address):
     return ip.is_private or ip.is_loopback or ip.is_link_local
 
 
-class StreamHandler(BaseHTTPRequestHandler):
-    """Unauthenticated audio stream for Music Assistant, on STREAM_PORT."""
+class SubsonicHandler(BaseHTTPRequestHandler):
+    """OpenSubsonic API for Music Assistant, on SUBSONIC_PORT."""
 
     protocol_version = "HTTP/1.1"
 
-    def do_HEAD(self):
-        self.handle_stream(head=True)
-
     def do_GET(self):
-        self.handle_stream(head=False)
+        self.handle_api(head=False)
 
-    def handle_stream(self, head):
+    def do_HEAD(self):
+        self.handle_api(head=True)
+
+    def do_POST(self):
+        self.handle_api(head=False)
+
+    def read_params(self):
+        path, _, query = self.path.partition("?")
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if self.command == "POST":
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(min(length, 1 << 20)).decode("utf-8", "replace")
+            pairs += urllib.parse.parse_qsl(body, keep_blank_values=True)
+        return path, dict(pairs)
+
+    def reply(self, payload, status=200):
+        self.close_connection = False
+        send_json(self, payload, status)
+
+    def handle_api(self, head):
         if not is_local_client(self.client_address[0]):
             self.send_error(403, "Local network only")
             return
-        path, _, query = self.path.partition("?")
-        params = urllib.parse.parse_qs(query)
-
-        if path == "/cd/disc.json":
-            try:
-                disc = current_disc()
-            except RuntimeError as exc:
-                send_json(self, {"error": str(exc)}, 404)
-                return
-            base = homeassistant.stream_base_url(OPTIONS, STREAM_PORT)
-            send_json(self, {
-                "disc_id": disc["disc_id"],
-                "tracks": [
-                    dict(track, url=url, **track_metadata(disc, track["number"]))
-                    for track, url in zip(disc["tracks"], track_urls(disc, base))
-                ],
-            })
-            return
-
-        if path == "/cd/playlist.m3u":
-            self.send_playlist(head)
-            return
-
-        match = re.fullmatch(r"/cd/track/(\d+)\.wav", path)
+        path, params = self.read_params()
+        match = re.fullmatch(r"(?:/.*)?/rest/([A-Za-z0-9]+)(?:\.view)?/?", path)
         if not match:
             self.send_error(404)
             return
-        self.send_track(int(match.group(1)), params.get("disc", [None])[0], head)
+        method = match.group(1)
+        if not subsonic.check_auth(
+            params, OPTIONS.get("subsonic_username"), OPTIONS.get("subsonic_password")
+        ):
+            self.reply(subsonic.error(40, "Wrong username or password", VERSION))
+            return
 
-    def send_playlist(self, head):
+        if method in ("stream", "download"):
+            self.send_stream(params.get("id"), head)
+            return
+        if method == "getCoverArt":
+            self.send_cover(params.get("id"), head)
+            return
+
+        library = None
+        try:
+            disc = disc_with_identity()
+            library = subsonic.Library(
+                disc, album_metadata(disc), lambda n: track_metadata(disc, n)
+            )
+        except RuntimeError:
+            pass  # No disc: empty library.
+        payload, failure = subsonic.answer(method, params, library)
+        if failure:
+            if failure[0] == 70 and "not supported" in failure[1]:
+                print(f"[CD Player] Subsonic call not supported: {method}", flush=True)
+            self.reply(subsonic.error(failure[0], failure[1], VERSION))
+            return
+        self.reply(subsonic.envelope(payload, VERSION))
+
+    def send_cover(self, item_id, head):
         try:
             disc = current_disc()
-        except RuntimeError as exc:
-            self.send_error(404, str(exc))
+        except RuntimeError:
+            disc = None
+        cover = None
+        if disc and item_id in (f"al-{disc['disc_id']}", f"ar-{disc['disc_id']}"):
+            cover = cover_art(disc)
+        if not cover:
+            self.send_error(404, "No cover art")
             return
-        base = homeassistant.stream_base_url(OPTIONS, STREAM_PORT)
-        lines = ["#EXTM3U"]
-        for track, url in zip(disc["tracks"], track_urls(disc, base)):
-            meta = track_metadata(disc, track["number"])
-            label = " - ".join(filter(None, [meta["artist"], meta["title"]]))
-            lines += [f"#EXTINF:{int(track['duration_s'])},{label}", url]
-        body = ("\n".join(lines) + "\n").encode("utf-8")
+        content_type, data = cover
         self.send_response(200)
-        self.send_header("Content-Type", "audio/x-mpegurl; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if not head:
-            self.wfile.write(body)
+            self.wfile.write(data)
 
-    def send_track(self, number, wanted_disc, head):
+    def send_stream(self, song_id, head):
+        parsed = subsonic.parse_track_id(song_id)
         try:
-            disc = current_disc()
+            disc = disc_with_identity()  # Tags in the WAV header.
         except RuntimeError as exc:
             self.send_error(404, str(exc))
             return
-        if wanted_disc and wanted_disc != disc["disc_id"]:
+        if not parsed or parsed[0] != disc["disc_id"]:
             self.send_error(404, "Ce CD n'est plus dans le lecteur")
             return
+        number = parsed[1]
         track = next((t for t in disc["tracks"] if t["number"] == number), None)
         if track is None:
             self.send_error(404, "Piste inconnue")
@@ -633,50 +653,20 @@ class StreamHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def log_message(self, fmt, *args):
-        print("[STREAM] " + fmt % args, flush=True)
+        print("[SUBSONIC] " + fmt % args, flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
-    def ingress_only(self):
+    def do_GET(self):
         # Keep the add-on UI accessible only through Home Assistant Ingress.
         if self.client_address[0] != INGRESS_PROXY_IP:
             self.send_error(403, "Ingress access only")
-            return False
-        return True
-
-    def do_POST(self):
-        if not self.ingress_only():
-            return
-        path = self.path.rstrip("/")
-        if path == "/api/play":
-            body = read_json_body(self)
-            track = body.get("track")
-            try:
-                send_json(self, play_disc(int(track) if track else None))
-            except (RuntimeError, ValueError) as exc:
-                print(f"[CD Player] Play error: {exc}", flush=True)
-                send_json(self, {"error": str(exc)}, 502)
-            return
-        if path == "/api/stop":
-            player = (OPTIONS.get("music_assistant_player") or "").strip()
-            error = None
-            if player:
-                try:
-                    homeassistant.stop_player(player)
-                except RuntimeError as exc:
-                    error = str(exc)
-            READER.stop()
-            send_json(self, {"stopped": True, "error": error})
-            return
-        self.send_error(404)
-
-    def do_GET(self):
-        if not self.ingress_only():
             return
 
         if self.path in ("/api/status", "/api/status/"):
             status = device_status()
-            status["music_assistant_player"] = OPTIONS.get("music_assistant_player")
+            status["subsonic_port"] = SUBSONIC_PORT
+            status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
             send_json(self, status)
             return
 
@@ -692,13 +682,6 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except RuntimeError as exc:
                 send_json(self, {"error": str(exc)}, 404)
-            return
-
-        if self.path in ("/api/players", "/api/players/"):
-            try:
-                send_json(self, {"players": homeassistant.music_assistant_players()})
-            except RuntimeError as exc:
-                send_json(self, {"error": str(exc)}, 502)
             return
 
         if self.path in ("/api/identify", "/api/identify/"):
@@ -736,16 +719,13 @@ INDEX_HTML = """<!doctype html>
 <style>
 body{font:16px system-ui;max-width:850px;margin:3rem auto;padding:0 1rem;background:#111827;color:#f9fafb}
 main{background:#1f2937;padding:1.5rem;border-radius:12px}
-button{background:#2563eb;color:white;border:0;border-radius:8px;padding:.8rem 1rem;font-size:1rem;cursor:pointer}
-button.small{padding:.3rem .6rem;font-size:.9rem}
-button.secondary{background:#374151}
+button{background:#374151;color:white;border:0;border-radius:8px;padding:.8rem 1rem;font-size:1rem;cursor:pointer}
 button:disabled{opacity:.6;cursor:wait}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#111827;padding:1rem;border-radius:8px}
 table{width:100%;border-collapse:collapse;margin:1rem 0}
 td{padding:.4rem;border-bottom:1px solid #374151}
 td.num,td.dur{color:#9ca3af;width:3.5rem}
-.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}
-#message{color:#93c5fd}
+code{background:#111827;padding:.1rem .3rem;border-radius:4px}
 details{margin-top:1.5rem}
 </style>
 </head>
@@ -755,14 +735,18 @@ details{margin-top:1.5rem}
 <img id="cover" alt="Pochette de l'album" style="width:180px;max-width:40%;border-radius:8px">
 <div id="album-info"></div>
 </div>
-<div class="row">
-<button id="play">Lire le CD dans Music Assistant</button>
-<button id="stop" class="secondary">Arrêter</button>
-<button id="identify" class="secondary">Identifier le CD</button>
-</div>
-<p id="player"></p>
-<p id="message"></p>
+<p id="hint">En attente d'un CD audio.</p>
 <table id="tracks"></table>
+<details id="setup"><summary>Ajouter le CD comme source dans Music Assistant</summary>
+<ol>
+<li>Dans Music Assistant : <b>Paramètres → Providers → Ajouter → Open Subsonic</b>.</li>
+<li>URL de base : <code>http://&lt;IP de Home Assistant&gt;</code>, port : <code id="port">4040</code>, chemin : vide.</li>
+<li>Utilisateur et mot de passe : <span id="auth"></span></li>
+<li>Le CD apparaît comme un album : choisissez-le et vos enceintes dans Music Assistant.
+Après avoir changé de CD, lancez une synchronisation du provider pour mettre la bibliothèque à jour.</li>
+</ol>
+</details>
+<button id="identify">Identifier le CD</button>
 <details><summary>Diagnostic</summary>
 <h2>Lecteur</h2>
 <pre id="status">Chargement…</pre>
@@ -789,21 +773,8 @@ async function loadTracks(){
    tr.insertCell().textContent=t.number;tr.cells[0].className='num';
    tr.insertCell().textContent=[t.title,t.artist].filter(Boolean).join(' — ');
    tr.insertCell().textContent=fmt(t.duration_s);tr.cells[2].className='dur';
-   const b=document.createElement('button');b.className='small';b.textContent='▶';
-   b.title='Lire à partir de cette piste';b.onclick=()=>play(t.number);
-   tr.insertCell().appendChild(b);
   }
  }catch(e){table.innerHTML='';}
-}
-
-async function play(track){
- $('message').textContent='Envoi du CD à Music Assistant…';
- try{
-  const r=await fetch('./api/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(track?{track}:{})});
-  const data=await r.json();
-  if(!r.ok)throw new Error(data.error);
-  $('message').textContent=data.tracks+' piste(s) envoyée(s) à '+data.player+'.';
- }catch(e){$('message').textContent='Erreur : '+e.message;}
 }
 
 async function identifyDisc(){
@@ -833,10 +804,13 @@ async function pollStatus(){
   const response=await fetch('./api/status',{cache:'no-store'});
   const data=await response.json();
   $('status').textContent=JSON.stringify(data,null,2);
-  $('player').textContent=data.music_assistant_player
-   ?'Lecteur Music Assistant : '+data.music_assistant_player
-   :'Aucun lecteur Music Assistant configuré : renseignez l’option music_assistant_player de l’add-on.';
-  $('play').disabled=!data.disc_present||!data.music_assistant_player;
+  $('port').textContent=data.subsonic_port;
+  $('auth').textContent=data.subsonic_password_set
+   ?'ceux des options de l’add-on.'
+   :'n’importe lesquels (aucun mot de passe défini dans les options de l’add-on).';
+  $('hint').textContent=data.disc_present
+   ?(data.streaming?'Lecture en cours depuis Music Assistant.':'CD prêt : lancez la lecture depuis Music Assistant.')
+   :'En attente d’un CD audio.';
   if(data.disc_present&&data.disc_id&&data.disc_id!==lastDiscId){
    lastDiscId=data.disc_id;
    loadTracks();
@@ -848,15 +822,13 @@ async function pollStatus(){
  }catch(e){$('status').textContent='Erreur : '+e.message;}
 }
 button.addEventListener('click',identifyDisc);
-$('play').addEventListener('click',()=>play());
-$('stop').addEventListener('click',()=>fetch('./api/stop',{method:'POST'}));
 pollStatus();
 setInterval(pollStatus,4000);
 </script></body></html>"""
 
 
-def serve(server_class, port, handler):
-    server = server_class(("0.0.0.0", port), handler)
+def serve(port, handler):
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     server.daemon_threads = True
     print(f"[CD Player] {handler.__name__} listening on 0.0.0.0:{port}", flush=True)
     server.serve_forever()
@@ -864,9 +836,6 @@ def serve(server_class, port, handler):
 
 if __name__ == "__main__":
     threading.Thread(
-        target=serve, args=(ThreadingHTTPServer, STREAM_PORT, StreamHandler),
-        daemon=True,
+        target=serve, args=(SUBSONIC_PORT, SubsonicHandler), daemon=True
     ).start()
-    if OPTIONS.get("auto_play"):
-        threading.Thread(target=auto_play_watcher, daemon=True).start()
-    serve(ThreadingHTTPServer, PORT, Handler)
+    serve(PORT, Handler)
