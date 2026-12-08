@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 INGRESS_PROXY_IP = "172.30.32.2"
-USER_AGENT = "HA-CD-Player/0.2.0 (https://github.com/5645646will/ha-cd-player)"
+USER_AGENT = "HA-CD-Player/0.3.1 (https://github.com/5645646will/ha-cd-player)"
 
 
 def device_status():
@@ -128,8 +128,11 @@ def identify_with_musicbrainz():
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
 
+    print(f"[CD Player] MusicBrainz URL: {url}", flush=True)
+
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
+            print(f"[CD Player] MusicBrainz HTTP: {response.status}", flush=True)
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -219,6 +222,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 send_json(self, identify_with_musicbrainz())
             except RuntimeError as exc:
+                print(f"[CD Player] Identification error: {exc}", flush=True)
                 send_json(self, {"error": str(exc)}, 502)
             except Exception as exc:
                 print(f"[CD Player] Identification error: {exc}", flush=True)
