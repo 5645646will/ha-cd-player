@@ -1,0 +1,277 @@
+"""Tests for CD streaming and the Subsonic API.
+
+Run: python3 -m unittest discover -s cd_player/tests
+The client test also runs if py-opensonic (the library Music Assistant's
+Subsonic provider uses) is installed: pip install py-opensonic
+"""
+
+import hashlib
+import http.client
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from http.server import ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "app"))
+
+# Put a fake cdparanoia first on PATH before the app imports.
+BIN = tempfile.mkdtemp()
+shutil.copy(os.path.join(HERE, "fake_cdparanoia"), os.path.join(BIN, "cdparanoia"))
+os.environ["PATH"] = BIN + os.pathsep + os.environ["PATH"]
+os.environ["OPTIONS_FILE"] = os.path.join(BIN, "missing.json")
+
+import cdaudio  # noqa: E402
+import main  # noqa: E402
+import subsonic  # noqa: E402
+
+try:
+    import libopensonic
+except ImportError:
+    libopensonic = None
+
+SECTOR = cdaudio.SECTOR_BYTES
+DISC = "abc-123_"
+IDENTITY = {"identified": True, "releases": [{
+    "id": "rel-1", "title": "Album Test", "artist": "Artiste", "date": "1999-05-01",
+    "tracks": [{"position": 1, "title": "Première"},
+               {"position": 2, "title": "Deuxième"}],
+}]}
+
+
+def install_fake_disc():
+    main.read_disc_toc = lambda: {"disc_id": DISC, "track_count": 2}
+    main.identify_with_musicbrainz = lambda: IDENTITY
+    main.forget_disc()
+    main.current_disc()
+
+
+class ParsingTests(unittest.TestCase):
+    def test_toc(self):
+        out = subprocess.run(["cdparanoia", "-Q"], capture_output=True, text=True).stderr
+        tracks = cdaudio.parse_cdparanoia_toc(out)
+        self.assertEqual([t["sectors"] for t in tracks], [150, 225])
+        self.assertEqual(tracks[1]["begin"], 150)
+
+    def test_msf(self):
+        self.assertEqual(cdaudio.msf(0), "0:00.00")
+        self.assertEqual(cdaudio.msf(4500 + 75 * 5 + 3), "1:05.03")
+
+    def test_range(self):
+        self.assertIsNone(cdaudio.parse_range(None, 100))
+        self.assertEqual(cdaudio.parse_range("bytes=10-", 100), (10, 99))
+        self.assertEqual(cdaudio.parse_range("bytes=10-200", 100), (10, 99))
+        self.assertEqual(cdaudio.parse_range("bytes=-20", 100), (80, 99))
+        with self.assertRaises(ValueError):
+            cdaudio.parse_range("bytes=100-", 100)
+
+    def test_local_clients(self):
+        for ip in ("127.0.0.1", "172.30.32.1", "192.168.1.20", "::ffff:10.0.0.2"):
+            self.assertTrue(main.is_local_client(ip), ip)
+        self.assertFalse(main.is_local_client("8.8.8.8"))
+
+    def test_track_id(self):
+        self.assertEqual(subsonic.parse_track_id("tr-abc-123_-7"), ("abc-123_", 7))
+        self.assertIsNone(subsonic.parse_track_id("al-abc"))
+
+    def test_auth(self):
+        self.assertTrue(subsonic.check_auth({}, "", ""))
+        token = hashlib.md5(b"secretSALT").hexdigest()
+        self.assertTrue(subsonic.check_auth({"u": "ma", "t": token, "s": "SALT"}, "ma", "secret"))
+        self.assertFalse(subsonic.check_auth({"u": "ma", "t": token, "s": "X"}, "ma", "secret"))
+        self.assertTrue(subsonic.check_auth({"u": "ma", "p": "enc:736563726574"}, "ma", "secret"))
+        self.assertFalse(subsonic.check_auth({"u": "other", "p": "secret"}, "ma", "secret"))
+
+
+class ServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        install_fake_disc()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), main.SubsonicHandler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        return resp, data
+
+    def api(self, name, **params):
+        import json
+        params.update(u="ma", p="x", v="1.16.1", c="test", f="json")
+        resp, data = self.request("GET", f"/rest/{name}.view?" + urllib.parse.urlencode(params))
+        self.assertEqual(resp.status, 200)
+        return json.loads(data)["subsonic-response"]
+
+
+class SubsonicApiTests(ServerTest):
+    def test_album_lists_tracks_with_titles(self):
+        album = self.api("getAlbum", id=f"al-{DISC}")["album"]
+        self.assertEqual(album["name"], "Album Test")
+        self.assertEqual(album["year"], 1999)
+        self.assertEqual([s["title"] for s in album["song"]], ["Première", "Deuxième"])
+        self.assertEqual(album["song"][1]["duration"], 3)
+
+    def test_empty_search_returns_everything(self):
+        result = self.api("search3", query='""', songCount=500)["searchResult3"]
+        self.assertEqual(len(result["song"]), 2)
+        self.assertEqual(len(result["album"]), 1)
+        result = self.api("search3", query="", songCount=500, songOffset=2)["searchResult3"]
+        self.assertEqual(result["song"], [])
+
+    def test_unknown_method_is_not_found(self):
+        response = self.api("createShare")
+        self.assertEqual(response["status"], "failed")
+        self.assertEqual(response["error"]["code"], 70)
+
+    def test_no_disc_gives_empty_library(self):
+        saved = main.read_disc_toc
+        def no_disc():
+            raise RuntimeError("no disc")
+        main.read_disc_toc = no_disc
+        main.forget_disc()
+        try:
+            self.assertEqual(self.api("getArtists")["artists"]["index"], [])
+            self.assertEqual(self.api("getAlbumList2", type="newest")["albumList2"]["album"], [])
+        finally:
+            main.read_disc_toc = saved
+            install_fake_disc()
+
+    def test_post_form_and_password(self):
+        main.OPTIONS["subsonic_password"] = "secret"
+        try:
+            body = urllib.parse.urlencode({"u": "ma", "p": "wrong", "f": "json"})
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            _, data = self.request("POST", "/rest/ping.view", body, headers)
+            self.assertIn(b'"code": 40', data)
+            body = urllib.parse.urlencode({"u": "ma", "p": "secret", "f": "json"})
+            _, data = self.request("POST", "/rest/ping.view", body, headers)
+            self.assertIn(b'"status": "ok"', data)
+        finally:
+            main.OPTIONS["subsonic_password"] = ""
+
+
+class StreamTests(ServerTest):
+    def stream_path(self, number=2):
+        return f"/rest/stream.view?id=tr-{DISC}-{number}&u=ma&p=x"
+
+    def test_full_track_is_valid_wav(self):
+        resp, body = self.request("GET", self.stream_path())
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(int(resp.getheader("Content-Length")), len(body))
+        header_len = len(body) - 225 * SECTOR
+        self.assertEqual(body[header_len:header_len + 2], bytes([2, 0]))
+        self.assertEqual(body[-2:], bytes([2, 224]))
+
+    def test_range_seeks_inside_track(self):
+        _, full = self.request("GET", self.stream_path())
+        header_len = len(full) - 225 * SECTOR
+        start = header_len + 100 * SECTOR + 7
+        resp, body = self.request("GET", self.stream_path(),
+                                  headers={"Range": f"bytes={start}-{start + 99}"})
+        self.assertEqual(resp.status, 206)
+        self.assertEqual(body, full[start:start + 100])
+        self.assertEqual(body[:2], bytes([100, 2]))  # sector 100 of track 2
+
+    def test_old_disc_is_404(self):
+        resp, _ = self.request("GET", "/rest/stream.view?id=tr-other-1")
+        self.assertEqual(resp.status, 404)
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe not installed")
+    def test_ffprobe_reads_tags_and_duration(self):
+        url = f"http://127.0.0.1:{self.port}{self.stream_path()}"
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration:format_tags=title,artist,album",
+             "-of", "default=nw=1", url],
+            capture_output=True, text=True, timeout=20,
+        ).stdout
+        self.assertIn("duration=3.000000", out)
+        self.assertIn("title=Deuxième", out)
+        self.assertIn("album=Album Test", out)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_ffmpeg_seek(self):
+        url = f"http://127.0.0.1:{self.port}{self.stream_path()}"
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", "1.5", "-i", url, "-f", "s16le", "-"],
+            capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertAlmostEqual(len(result.stdout) / (44100 * 4), 1.5, places=2)
+
+
+@unittest.skipUnless(libopensonic, "py-opensonic not installed")
+class OpenSubsonicClientTests(ServerTest):
+    """Drive the server with the client library Music Assistant uses."""
+
+    def test_browse_and_stream(self):
+        conn = libopensonic.Connection("http://127.0.0.1", "ma", "pw", port=self.port)
+        self.assertTrue(conn.ping())
+        self.assertTrue(conn.get_open_subsonic_extensions())
+        artists = conn.get_artists()
+        artist = artists.index[0].artist[0]
+        self.assertEqual(artist.name, "Artiste")
+        full_artist = conn.get_artist(artist.id)
+        album = conn.get_album(full_artist.album[0].id)
+        self.assertEqual(album.name, "Album Test")
+        self.assertEqual(album.song[0].title, "Première")
+        self.assertEqual(conn.get_song(album.song[1].id).track, 2)
+        self.assertEqual(len(conn.get_album_list2("alphabeticalByName")), 1)
+        result = conn.search3("", song_count=500)
+        self.assertEqual(len(result.song), 2)
+        self.assertEqual(conn.get_playlists(), [])
+
+    def test_stream_through_client(self):
+        import asyncio
+        conn = libopensonic.AsyncConnection("http://127.0.0.1", "ma", "pw", port=self.port)
+
+        async def fetch():
+            response = await conn.stream(f"tr-{DISC}-1")
+            data = await response.read()
+            await conn._sess.close()
+            return response.status, data
+
+        status, data = asyncio.run(fetch())
+        self.assertEqual(status, 200)
+        self.assertEqual(data[-2:], bytes([1, 149]))
+
+
+class TakeoverTests(unittest.TestCase):
+    def test_new_stream_stops_previous(self):
+        reader = cdaudio.DriveReader("/dev/null")
+        first_started = threading.Event()
+        results = {}
+
+        def slow_write(chunk):
+            first_started.set()
+            threading.Event().wait(0.05)
+
+        def first():
+            results["first"] = reader.stream(2, 0, 225 * SECTOR, slow_write)
+
+        thread = threading.Thread(target=first)
+        thread.start()
+        first_started.wait(5)
+        results["second"] = reader.stream(1, 0, 150 * SECTOR, lambda c: None)
+        thread.join(5)
+        self.assertEqual(results["second"], 150 * SECTOR)
+        self.assertLess(results["first"], 225 * SECTOR)
+        self.assertFalse(reader.busy)
+
+
+if __name__ == "__main__":
+    unittest.main()

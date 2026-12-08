@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""CD Player diagnostic UI and MusicBrainz disc identification."""
+"""CD Player: disc identification, CD streaming and Music Assistant playback."""
 
 import base64
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -16,9 +17,41 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cdaudio
+import subsonic
+
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
+SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
+VERSION = "0.4.0"
+USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
+
+OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
+
+
+def load_options():
+    options = {"subsonic_username": "", "subsonic_password": "", "paranoia": False}
+    try:
+        with open(OPTIONS_FILE, encoding="utf-8") as handle:
+            options.update(json.load(handle))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        print(f"[CD Player] Cannot read {OPTIONS_FILE}: {exc}", flush=True)
+    return options
+
+
+OPTIONS = load_options()
+READER = cdaudio.DriveReader(DEVICE, paranoia=bool(OPTIONS.get("paranoia")))
+
+# Playback state for the inserted disc (track list, MusicBrainz result,
+# cover), so the drive is not queried again while it streams audio.
+_state_lock = threading.Lock()
+_state = {"disc_id": None, "toc": None, "tracks": None, "identity": None,
+               "identity_at": 0.0, "cover": None}
+IDENTIFY_RETRY_SECONDS = 600
+
 MUSICBRAINZ_MIN_INTERVAL = 1.1  # seconds; MusicBrainz allows 1 request/second
 MUSICBRAINZ_ATTEMPTS = 4
 MUSICBRAINZ_MAX_RETRY_DELAY = 10
@@ -26,7 +59,6 @@ _identify_lock = threading.Lock()
 _identify_cache = {}
 _last_musicbrainz_request = 0.0
 TOC_READ_TIMEOUT = 30  # seconds; a USB drive can take a while to spin up
-USER_AGENT = "HA-CD-Player/0.3.4 (https://github.com/5645646will/ha-cd-player)"
 
 
 def device_status():
@@ -51,20 +83,27 @@ def device_status():
             result["open_error"] = f"{exc.__class__.__name__}: {exc}"
 
         if result["readable"]:
-            try:
-                disc = get_disc()
+            if READER.busy and _state["disc_id"]:
+                # Querying the drive now would interrupt playback.
                 result["disc_present"] = True
-                result["disc_id"] = disc["disc_id"]
-                result["track_count"] = disc["track_count"]
-            except NoDiscError:
-                # An empty drive is a normal state; the UI polls for insertion.
-                pass
-            except RuntimeError as exc:
-                # A disc is in the drive but its TOC could not be read right
-                # now (spin-up, busy drive). Do not report it as removed.
-                result["disc_present"] = True
-                result["disc_error"] = str(exc)
-            result["drive_status"] = DRIVE_STATUS_NAMES.get(_last_drive_status)
+                result["disc_id"] = _state["disc_id"]
+                result["track_count"] = len(_state["tracks"] or [])
+            else:
+                try:
+                    disc = get_disc()
+                    result["disc_present"] = True
+                    result["disc_id"] = disc["disc_id"]
+                    result["track_count"] = disc["track_count"]
+                except NoDiscError:
+                    # An empty drive is a normal state; the UI polls for insertion.
+                    forget_disc()
+                except RuntimeError as exc:
+                    # A disc is in the drive but its TOC could not be read right
+                    # now (spin-up, busy drive). Do not report it as removed.
+                    result["disc_present"] = True
+                    result["disc_error"] = str(exc)
+                result["drive_status"] = DRIVE_STATUS_NAMES.get(_last_drive_status)
+    result["streaming"] = READER.busy
     return result
 
 
@@ -258,6 +297,33 @@ def read_disc_toc():
         raise first_error
 
 
+def forget_disc():
+    with _state_lock:
+        _state.update(disc_id=None, toc=None, tracks=None, identity=None,
+                           identity_at=0.0, cover=None)
+
+
+def current_disc(use_cache_only=False):
+    """TOC and sector-exact track list of the inserted disc (cached)."""
+    if use_cache_only or READER.busy:
+        with _state_lock:
+            if _state["disc_id"] and _state["tracks"]:
+                return dict(_state)
+        if use_cache_only:
+            raise RuntimeError("Aucun CD en mémoire : rechargez la page du lecteur.")
+    toc = get_disc()
+    with _state_lock:
+        if _state["disc_id"] == toc["disc_id"] and _state["tracks"]:
+            return dict(_state)
+    with _disc_lock:  # Serialize with the TOC reads in get_disc().
+        tracks = cdaudio.read_tracks(DEVICE)
+    with _state_lock:
+        if _state["disc_id"] != toc["disc_id"]:
+            _state.update(identity=None, identity_at=0.0, cover=None)
+        _state.update(disc_id=toc["disc_id"], toc=toc, tracks=tracks)
+        return dict(_state)
+
+
 def artist_credit_to_string(credit):
     """Flatten MusicBrainz artist-credit entries, including join phrases."""
     parts = []
@@ -410,6 +476,88 @@ def build_identify_result(disc, data):
     }
 
 
+
+
+def identify_cached():
+    """MusicBrainz identification, looked up once per disc.
+
+    An unknown disc is looked up again after IDENTIFY_RETRY_SECONDS, so that
+    Music Assistant's many API calls don't each wait on MusicBrainz.
+    """
+    disc = current_disc()
+    identity = disc["identity"]
+    if identity is not None and (
+        identity.get("identified")
+        or time.time() - disc["identity_at"] < IDENTIFY_RETRY_SECONDS
+    ):
+        return identity
+    identity = identify_with_musicbrainz()
+    with _state_lock:
+        if _state["disc_id"] == disc["disc_id"]:
+            _state.update(identity=identity, identity_at=time.time())
+    return identity
+
+
+def release_of(disc):
+    return ((disc.get("identity") or {}).get("releases") or [None])[0]
+
+
+def album_metadata(disc):
+    release = release_of(disc) or {}
+    return {
+        "album": release.get("title"),
+        "artist": release.get("artist"),
+        "date": release.get("date"),
+        "release_id": release.get("id"),
+        "cover_art_url": release.get("cover_art_url"),
+    }
+
+
+def track_metadata(disc, number):
+    """Title/artist/album for a track from the cached MusicBrainz result."""
+    release = release_of(disc)
+    meta = {"title": f"Piste {number}", "artist": None, "album": "CD audio"}
+    if not release:
+        return meta
+    meta["album"] = release.get("title") or meta["album"]
+    meta["artist"] = release.get("artist")
+    for track in release.get("tracks", []):
+        if str(track.get("position")) == str(number):
+            meta["title"] = track.get("title") or meta["title"]
+            meta["artist"] = track.get("artist") or meta["artist"]
+    return meta
+
+
+def disc_with_identity():
+    """Current disc with MusicBrainz metadata when it can be had."""
+    try:
+        if not READER.busy:
+            identify_cached()
+    except RuntimeError as exc:
+        print(f"[CD Player] No metadata: {exc}", flush=True)
+    return current_disc()
+
+
+def cover_art(disc):
+    """Front cover bytes from the Cover Art Archive, cached per disc."""
+    if disc.get("cover"):
+        return disc["cover"]
+    url = album_metadata(disc).get("cover_art_url")
+    if not url:
+        return None
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            cover = (response.headers.get("Content-Type", "image/jpeg"), response.read())
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"[CD Player] Cover art unavailable: {exc}", flush=True)
+        return None
+    with _state_lock:
+        if _state["disc_id"] == disc["disc_id"]:
+            _state["cover"] = cover
+    return cover
+
+
 def send_json(handler, payload, status=200):
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
@@ -419,20 +567,206 @@ def send_json(handler, payload, status=200):
     handler.wfile.write(body)
 
 
+def is_local_client(address):
+    """Subsonic port: only loopback, the Docker networks and the private LAN."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+class SubsonicHandler(BaseHTTPRequestHandler):
+    """OpenSubsonic API for Music Assistant, on SUBSONIC_PORT."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.handle_api(head=False)
+
+    def do_HEAD(self):
+        self.handle_api(head=True)
+
+    def do_POST(self):
+        self.handle_api(head=False)
+
+    def read_params(self):
+        path, _, query = self.path.partition("?")
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if self.command == "POST":
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(min(length, 1 << 20)).decode("utf-8", "replace")
+            pairs += urllib.parse.parse_qsl(body, keep_blank_values=True)
+        return path, dict(pairs)
+
+    def reply(self, payload, status=200):
+        self.close_connection = False
+        send_json(self, payload, status)
+
+    def handle_api(self, head):
+        if not is_local_client(self.client_address[0]):
+            self.send_error(403, "Local network only")
+            return
+        path, params = self.read_params()
+        match = re.fullmatch(r"(?:/.*)?/rest/([A-Za-z0-9]+)(?:\.view)?/?", path)
+        if not match:
+            self.send_error(404)
+            return
+        method = match.group(1)
+        if not subsonic.check_auth(
+            params, OPTIONS.get("subsonic_username"), OPTIONS.get("subsonic_password")
+        ):
+            self.reply(subsonic.error(40, "Wrong username or password", VERSION))
+            return
+
+        if method in ("stream", "download"):
+            self.send_stream(params.get("id"), head)
+            return
+        if method == "getCoverArt":
+            self.send_cover(params.get("id"), head)
+            return
+
+        library = None
+        try:
+            disc = disc_with_identity()
+            library = subsonic.Library(
+                disc, album_metadata(disc), lambda n: track_metadata(disc, n)
+            )
+        except RuntimeError:
+            pass  # No disc: empty library.
+        payload, failure = subsonic.answer(method, params, library)
+        if failure:
+            if failure[0] == 70 and "not supported" in failure[1]:
+                print(f"[CD Player] Subsonic call not supported: {method}", flush=True)
+            self.reply(subsonic.error(failure[0], failure[1], VERSION))
+            return
+        self.reply(subsonic.envelope(payload, VERSION))
+
+    def send_cover(self, item_id, head):
+        try:
+            disc = current_disc()
+        except RuntimeError:
+            disc = None
+        cover = None
+        if disc and item_id in (f"al-{disc['disc_id']}", f"ar-{disc['disc_id']}"):
+            cover = cover_art(disc)
+        if not cover:
+            self.send_error(404, "No cover art")
+            return
+        content_type, data = cover
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def send_stream(self, song_id, head):
+        parsed = subsonic.parse_track_id(song_id)
+        try:
+            disc = disc_with_identity()  # Tags in the WAV header.
+        except RuntimeError as exc:
+            self.send_error(404, str(exc))
+            return
+        if not parsed or parsed[0] != disc["disc_id"]:
+            self.send_error(404, "Ce CD n'est plus dans le lecteur")
+            return
+        number = parsed[1]
+        track = next((t for t in disc["tracks"] if t["number"] == number), None)
+        if track is None:
+            self.send_error(404, "Piste inconnue")
+            return
+
+        meta = track_metadata(disc, number)
+        data_bytes = track["sectors"] * cdaudio.SECTOR_BYTES
+        header = cdaudio.wav_header(
+            data_bytes, meta["title"], meta["artist"], meta["album"], str(number)
+        )
+        total = len(header) + data_bytes
+        try:
+            byte_range = cdaudio.parse_range(self.headers.get("Range"), total)
+        except ValueError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{total}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        start, end = byte_range or (0, total - 1)
+
+        self.send_response(206 if byte_range else 200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if byte_range:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if head:
+            return
+
+        remaining = end - start + 1
+        try:
+            if start < len(header):
+                part = header[start:start + remaining]
+                self.wfile.write(part)
+                remaining -= len(part)
+                start = len(header)
+            if remaining <= 0:
+                return
+            offset = start - len(header)
+            sector, skip = divmod(offset, cdaudio.SECTOR_BYTES)
+            pending_skip = [skip]
+
+            def write(chunk):
+                if pending_skip[0]:
+                    cut = min(pending_skip[0], len(chunk))
+                    chunk = chunk[cut:]
+                    pending_skip[0] -= cut
+                if chunk:
+                    self.wfile.write(chunk)
+
+            READER.stream(number, sector, remaining + skip, write)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The player closed the connection (seek, stop, next track).
+        self.close_connection = True
+
+    def log_message(self, fmt, *args):
+        print("[SUBSONIC] " + fmt % args, flush=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        # Keep the add-on accessible only through Home Assistant Ingress.
+        # Keep the add-on UI accessible only through Home Assistant Ingress.
         if self.client_address[0] != INGRESS_PROXY_IP:
             self.send_error(403, "Ingress access only")
             return
 
         if self.path in ("/api/status", "/api/status/"):
-            send_json(self, device_status())
+            status = device_status()
+            status["subsonic_port"] = SUBSONIC_PORT
+            status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
+            send_json(self, status)
+            return
+
+        if self.path in ("/api/tracks", "/api/tracks/"):
+            try:
+                disc = current_disc()
+                send_json(self, {
+                    "disc_id": disc["disc_id"],
+                    "tracks": [
+                        dict(track, **track_metadata(disc, track["number"]))
+                        for track in disc["tracks"]
+                    ],
+                })
+            except RuntimeError as exc:
+                send_json(self, {"error": str(exc)}, 404)
             return
 
         if self.path in ("/api/identify", "/api/identify/"):
             try:
-                send_json(self, identify_with_musicbrainz())
+                send_json(self, identify_cached())
             except RuntimeError as exc:
                 print(f"[CD Player] Identification error: {exc}", flush=True)
                 send_json(self, {"error": str(exc)}, 502)
@@ -445,7 +779,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
             return
 
-        body = """<!doctype html>
+        body = INDEX_HTML.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        print("[HTTP] " + fmt % args, flush=True)
+
+
+INDEX_HTML = """<!doctype html>
 <html lang="fr">
 <head>
 <meta charset="utf-8">
@@ -454,42 +799,67 @@ class Handler(BaseHTTPRequestHandler):
 <style>
 body{font:16px system-ui;max-width:850px;margin:3rem auto;padding:0 1rem;background:#111827;color:#f9fafb}
 main{background:#1f2937;padding:1.5rem;border-radius:12px}
-button{background:#2563eb;color:white;border:0;border-radius:8px;padding:.8rem 1rem;font-size:1rem;cursor:pointer}
+button{background:#374151;color:white;border:0;border-radius:8px;padding:.8rem 1rem;font-size:1rem;cursor:pointer}
 button:disabled{opacity:.6;cursor:wait}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#111827;padding:1rem;border-radius:8px}
+table{width:100%;border-collapse:collapse;margin:1rem 0}
+td{padding:.4rem;border-bottom:1px solid #374151}
+td.num,td.dur{color:#9ca3af;width:3.5rem}
+code{background:#111827;padding:.1rem .3rem;border-radius:4px}
+details{margin-top:1.5rem}
 </style>
 </head>
 <body><main>
 <h1>CD Audio Player</h1>
-<p>Étape 2 — Identification du CD avec MusicBrainz.</p>
-<h2>Lecteur</h2>
-<pre id="status">Chargement…</pre>
-<button id="identify">Identifier le CD</button>
-<h2>Album détecté</h2>
 <div id="album" style="display:none;align-items:flex-start;gap:1rem;margin:1rem 0">
 <img id="cover" alt="Pochette de l'album" style="width:180px;max-width:40%;border-radius:8px">
 <div id="album-info"></div>
 </div>
+<p id="hint">En attente d'un CD audio.</p>
+<table id="tracks"></table>
+<details id="setup"><summary>Ajouter le CD comme source dans Music Assistant</summary>
+<ol>
+<li>Dans Music Assistant : <b>Paramètres → Providers → Ajouter → Open Subsonic</b>.</li>
+<li>URL de base : <code>http://&lt;IP de Home Assistant&gt;</code>, port : <code id="port">4040</code>, chemin : vide.</li>
+<li>Utilisateur et mot de passe : <span id="auth"></span></li>
+<li>Le CD apparaît comme un album : choisissez-le et vos enceintes dans Music Assistant.
+Après avoir changé de CD, lancez une synchronisation du provider pour mettre la bibliothèque à jour.</li>
+</ol>
+</details>
+<button id="identify">Identifier le CD</button>
+<details><summary>Diagnostic</summary>
+<h2>Lecteur</h2>
+<pre id="status">Chargement…</pre>
+<h2>MusicBrainz</h2>
 <pre id="result">En attente d'un CD audio.</pre>
+</details>
 </main>
 <script>
-fetch('./api/status').then(r=>r.json()).then(v=>{
- document.getElementById('status').textContent=JSON.stringify(v,null,2);
-}).catch(e=>{
- document.getElementById('status').textContent='Erreur : '+e;
-});
-const output=document.getElementById('result');
-const button=document.getElementById('identify');
-const album=document.getElementById('album');
-const cover=document.getElementById('cover');
-const albumInfo=document.getElementById('album-info');
-let lastDiscId=null;
-let identifying=false;
+const $=id=>document.getElementById(id);
+const output=$('result'),button=$('identify'),album=$('album'),cover=$('cover'),albumInfo=$('album-info');
+let lastDiscId=null,identifying=false;
+
+function fmt(s){s=Math.round(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
+
+async function loadTracks(){
+ const table=$('tracks');
+ try{
+  const r=await fetch('./api/tracks',{cache:'no-store'});
+  const data=await r.json();
+  if(!r.ok)throw new Error(data.error);
+  table.innerHTML='';
+  for(const t of data.tracks){
+   const tr=table.insertRow();
+   tr.insertCell().textContent=t.number;tr.cells[0].className='num';
+   tr.insertCell().textContent=[t.title,t.artist].filter(Boolean).join(' — ');
+   tr.insertCell().textContent=fmt(t.duration_s);tr.cells[2].className='dur';
+  }
+ }catch(e){table.innerHTML='';}
+}
 
 async function identifyDisc(){
  if(identifying)return;
- identifying=true;
- button.disabled=true;
+ identifying=true;button.disabled=true;
  output.textContent='Lecture du CD et interrogation de MusicBrainz…';
  try{
   const response=await fetch('./api/identify');
@@ -504,50 +874,48 @@ async function identifyDisc(){
     cover.onerror=()=>{album.style.display='none';};
     cover.src=release.cover_art_url;
    }
-  }else{
-   album.style.display='none';
-  }
- }catch(e){
-  output.textContent='Erreur : '+e.message;
- }finally{
-  identifying=false;
-  button.disabled=false;
- }
+  }else{album.style.display='none';}
+ }catch(e){output.textContent='Erreur : '+e.message;}
+ finally{identifying=false;button.disabled=false;loadTracks();}
 }
 
 async function pollStatus(){
  try{
   const response=await fetch('./api/status',{cache:'no-store'});
   const data=await response.json();
-  document.getElementById('status').textContent=JSON.stringify(data,null,2);
+  $('status').textContent=JSON.stringify(data,null,2);
+  $('port').textContent=data.subsonic_port;
+  $('auth').textContent=data.subsonic_password_set
+   ?'ceux des options de l’add-on.'
+   :'n’importe lesquels (aucun mot de passe défini dans les options de l’add-on).';
+  $('hint').textContent=data.disc_present
+   ?(data.streaming?'Lecture en cours depuis Music Assistant.':'CD prêt : lancez la lecture depuis Music Assistant.')
+   :'En attente d’un CD audio.';
   if(data.disc_present&&data.disc_id&&data.disc_id!==lastDiscId){
    lastDiscId=data.disc_id;
+   loadTracks();
    identifyDisc();
   }else if(!data.disc_present){
-   lastDiscId=null;
-   album.style.display='none';
+   lastDiscId=null;album.style.display='none';$('tracks').innerHTML='';
    output.textContent='En attente d’un CD audio.';
   }
- }catch(e){
-  document.getElementById('status').textContent='Erreur : '+e.message;
- }
+ }catch(e){$('status').textContent='Erreur : '+e.message;}
 }
 button.addEventListener('click',identifyDisc);
 pollStatus();
 setInterval(pollStatus,4000);
-</script></body></html>""".encode("utf-8")
+</script></body></html>"""
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
-    def log_message(self, fmt, *args):
-        print("[HTTP] " + fmt % args, flush=True)
+def serve(port, handler):
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    server.daemon_threads = True
+    print(f"[CD Player] {handler.__name__} listening on 0.0.0.0:{port}", flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[CD Player] Listening on 0.0.0.0:{PORT}", flush=True)
-    server.serve_forever()
+    threading.Thread(
+        target=serve, args=(SUBSONIC_PORT, SubsonicHandler), daemon=True
+    ).start()
+    serve(PORT, Handler)

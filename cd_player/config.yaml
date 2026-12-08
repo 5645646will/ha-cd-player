@@ -1,5 +1,5 @@
 name: "CD Audio Player"
-version: "0.3.4"
+version: "0.4.0"
 slug: "cd_player"
 description: "USB audio CD playback and FLAC ripping for Home Assistant"
 url: "https://github.com/5645646will/ha-cd-player"
@@ -21,3 +21,12 @@ panel_icon: mdi:disc
 panel_title: CD Player
 ports:
   8099/tcp: null
+  4040/tcp: 4040
+options:
+  subsonic_username: ""
+  subsonic_password: ""
+  paranoia: false
+schema:
+  subsonic_username: str?
+  subsonic_password: password?
+  paranoia: bool

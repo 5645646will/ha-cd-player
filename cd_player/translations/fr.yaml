@@ -1,0 +1,18 @@
+configuration:
+  subsonic_username:
+    name: Utilisateur Subsonic
+    description: >-
+      Utilisateur attendu par la source Open Subsonic de Music Assistant.
+      Laisser vide pour accepter n'importe quel nom.
+  subsonic_password:
+    name: Mot de passe Subsonic
+    description: >-
+      Laisser vide pour ne pas demander de mot de passe (le port n'est
+      accessible que depuis le réseau local).
+  paranoia:
+    name: Lecture vérifiée (paranoia)
+    description: >-
+      Active les vérifications de cdparanoia. Plus fiable sur un disque rayé,
+      mais la lecture peut alors saccader.
+network:
+  4040/tcp: Serveur Open Subsonic pour Music Assistant (réseau local)
