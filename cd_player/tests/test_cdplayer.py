@@ -27,11 +27,13 @@ os.environ["PATH"] = BIN + os.pathsep + os.environ["PATH"]
 os.environ["OPTIONS_FILE"] = os.path.join(BIN, "missing.json")
 os.environ["DISC_STORE"] = os.path.join(BIN, "discs")
 os.environ["READ_AHEAD_DIR"] = os.path.join(BIN, "cache")
+os.environ["MEDIA_ROOT"] = os.path.join(BIN, "media")
 
 import cdaudio  # noqa: E402
 import discstore  # noqa: E402
 import main  # noqa: E402
 import readahead  # noqa: E402
+import ripper  # noqa: E402
 
 REAL_IDENTIFY = main.identify_with_musicbrainz
 import subsonic  # noqa: E402
@@ -284,6 +286,102 @@ class ReadAheadTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(cache.root, "disc")))
 
 
+COVER = (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+         b"\xff\xdb\x00C\x00" + bytes([8] * 64) +
+         b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+         b"\xff\xc4\x00\x14\x00\x01" + bytes(15) + b"\x00"
+         b"\xff\xc4\x00\x14\x10\x01" + bytes(15) + b"\x00"
+         b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xd2\xcf \xff\xd9")
+
+
+class RipperTests(unittest.TestCase):
+    def rip(self, fmt, mode="secure", cache=None, **extra):
+        install_fake_disc()
+        disc = main.disc_with_identity()
+        settings = dict(main.rip_settings(), format=fmt, mode=mode, **extra)
+        rp = ripper.Ripper("/dev/null")
+        rp.start(disc, main.album_metadata(disc), lambda n: main.track_metadata(disc, n),
+                 ("image/jpeg", COVER), settings, cache=cache)
+        rp._thread.join(60)
+        self.addCleanup(shutil.rmtree, os.environ["MEDIA_ROOT"], True)
+        return rp
+
+    def probe(self, path):
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "format=duration:format_tags=title,artist,album,track:stream_tags=title,artist,album",
+             "-of", "default=nw=1", path], capture_output=True, text=True).stdout.lower()
+        return out
+
+    def check_album(self, rp, ext):
+        self.assertEqual(rp.status["state"], "done", rp.status)
+        folder = rp.status["folder"]
+        self.assertTrue(folder.endswith(os.path.join("Artiste", "Album Test (1999)")), folder)
+        files = sorted(os.listdir(folder))
+        self.assertEqual(files, ["01 - Première." + ext, "02 - Deuxième." + ext, "cover.jpg"])
+        return os.path.join(folder, "02 - Deuxième." + ext)
+
+    @unittest.skipUnless(shutil.which("flac") and shutil.which("ffprobe"), "flac/ffprobe missing")
+    def test_flac_secure_with_tags(self):
+        path = self.check_album(self.rip("flac"), "flac")
+        out = self.probe(path)
+        self.assertIn("duration=3.000000", out)
+        self.assertIn("title=deuxième", out)
+        self.assertIn("album=album test", out)
+        # Lossless: decoded audio equals what the drive gave.
+        pcm = subprocess.run(["flac", "-d", "-c", "--force-raw-format", "--endian=little",
+                              "--sign=signed", path], capture_output=True).stdout
+        self.assertEqual(pcm[:2], bytes([2, 0]))
+        self.assertEqual(len(pcm), 225 * SECTOR)
+
+    @unittest.skipUnless(shutil.which("lame") and shutil.which("ffprobe"), "lame missing")
+    def test_mp3(self):
+        out = self.probe(self.check_album(self.rip("mp3", mp3_quality="192k"), "mp3"))
+        self.assertIn("title=deuxième", out)
+        self.assertIn("artist=artiste", out)
+
+    @unittest.skipUnless(shutil.which("opusenc") and shutil.which("ffprobe"), "opusenc missing")
+    def test_opus(self):
+        out = self.probe(self.check_album(self.rip("opus"), "opus"))
+        self.assertIn("title=deuxième", out)
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe missing")
+    def test_wav_fast_from_read_ahead_cache(self):
+        install_fake_disc()
+        main.CACHE.start(DISC, main.tracks_from_toc(FAKE_TOC))
+        rp = self.rip("wav", mode="fast", cache=main.CACHE)
+        self.assertFalse(rp.status["uses_drive"])
+        out = self.probe(self.check_album(rp, "wav"))
+        self.assertIn("duration=3.000000", out)
+
+    def test_cancel_removes_partial_file(self):
+        os.environ["FAKE_CDPARANOIA_DELAY"] = "0.01"
+        self.addCleanup(os.environ.pop, "FAKE_CDPARANOIA_DELAY")
+        install_fake_disc()
+        disc = main.disc_with_identity()
+        rp = ripper.Ripper("/dev/null")
+        rp.start(disc, main.album_metadata(disc), lambda n: main.track_metadata(disc, n),
+                 None, dict(main.rip_settings(), format="wav"))
+        self.addCleanup(shutil.rmtree, os.environ["MEDIA_ROOT"], True)
+        threading.Event().wait(0.5)
+        rp.cancel()
+        rp._thread.join(10)
+        self.assertEqual(rp.status["state"], "cancelled")
+        self.assertEqual(os.listdir(rp.status["folder"]), [])
+
+    def test_folder_must_stay_in_media(self):
+        root = os.path.realpath(os.environ["MEDIA_ROOT"])
+        self.assertEqual(ripper.output_folder("/media/music"), os.path.join(root, "music"))
+        self.assertEqual(ripper.output_folder("music/cd"), os.path.join(root, "music", "cd"))
+        for bad in ("/etc", "/media/../etc", "../x"):
+            with self.assertRaises(RuntimeError):
+                ripper.output_folder(bad)
+
+    def test_safe_names(self):
+        self.assertEqual(ripper.safe_name('AC/DC: "Live"?', "x"), "AC_DC_ _Live__")
+        self.assertEqual(ripper.safe_name("...", "x"), "x")
+
+
 class DiscStoreTests(unittest.TestCase):
     def test_save_load_usage_purge(self):
         discstore.purge()
@@ -339,6 +437,15 @@ class OpenSubsonicClientTests(ServerTest):
         result = conn.search3("", song_count=500)
         self.assertEqual(len(result.song), 2)
         self.assertEqual(conn.get_playlists(), [])
+        # Optional calls must parse too (MA reported "value missing in Lyrics").
+        self.assertEqual(conn.get_lyrics("Artiste", "Première").value, "")
+        self.assertEqual(conn.get_lyrics_by_song_id(album.song[0].id), [])
+        conn.get_play_queue()
+        conn.get_bookmarks()
+        conn.get_now_playing()
+        conn.get_starred2()
+        conn.get_artist_info2(artist.id)
+        conn.get_album_info2(album.id)
 
     def test_stream_through_client(self):
         import asyncio

@@ -30,5 +30,26 @@ configuration:
       Lit tout le disque dès son insertion dans un cache temporaire (environ
       700 Mo au plus, effacé au changement de CD) pour un démarrage et une
       avance rapide instantanés.
+  rip_format:
+    name: Format d'extraction
+    description: FLAC (sans perte), MP3, Opus ou WAV.
+  rip_mode:
+    name: Mode d'extraction
+    description: >-
+      Sécurisée : lecture vérifiée par cdparanoia (plus lente, recommandée,
+      lecture indisponible pendant l'extraction). Rapide : depuis la lecture
+      anticipée, la lecture reste possible.
+  rip_folder:
+    name: Dossier de destination
+    description: Dans /media, par exemple /media/music. Rangement Artiste/Album (année)/NN - Titre.
+  rip_flac_level:
+    name: Compression FLAC
+    description: 0 (rapide) à 8 (fichiers plus petits). Le son est identique.
+  rip_mp3_quality:
+    name: Qualité MP3
+    description: V0/V2/V4 (débit variable, V0 = meilleur) ou débit fixe 320k/256k/192k.
+  rip_opus_bitrate:
+    name: Débit Opus (kbit/s)
+    description: 64 à 256. 160 est transparent pour la plupart des oreilles.
 network:
   4040/tcp: Serveur Open Subsonic pour Music Assistant (réseau local)

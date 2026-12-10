@@ -21,13 +21,14 @@ import cdaudio
 import discstore
 import musicassistant
 import readahead
+import ripper
 import subsonic
 
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -41,6 +42,12 @@ def load_options():
         "music_assistant_url": "",
         "music_assistant_token": "",
         "read_ahead": True,
+        "rip_format": "flac",
+        "rip_mode": "secure",
+        "rip_folder": "/media/music",
+        "rip_flac_level": 5,
+        "rip_mp3_quality": "V0",
+        "rip_opus_bitrate": 160,
     }
     try:
         with open(OPTIONS_FILE, encoding="utf-8") as handle:
@@ -54,6 +61,7 @@ def load_options():
 
 OPTIONS = load_options()
 READER = cdaudio.DriveReader(DEVICE, paranoia=bool(OPTIONS.get("paranoia")))
+RIPPER = ripper.Ripper(DEVICE)
 CACHE = readahead.DiscCache(
     DEVICE,
     root=os.environ.get("READ_AHEAD_DIR", "/tmp/cd-cache"),
@@ -342,7 +350,8 @@ def current_disc():
             _state.update(disc_id=toc["disc_id"], toc=toc, tracks=tracks_from_toc(toc),
                           identity=None, identity_at=0.0, cover=None)
         disc = dict(_state)
-    if OPTIONS.get("read_ahead") and CACHE.disc_id != disc["disc_id"]:
+    if (OPTIONS.get("read_ahead") and CACHE.disc_id != disc["disc_id"]
+            and not RIPPER.uses_drive):
         start_read_ahead(disc)
     return disc
 
@@ -609,6 +618,36 @@ def cover_art(disc):
     return cover
 
 
+def rip_settings(overrides=None):
+    """Rip settings from the add-on options, optionally overridden by the page."""
+    settings = {
+        "format": OPTIONS.get("rip_format", "flac"),
+        "mode": OPTIONS.get("rip_mode", "secure"),
+        "folder": OPTIONS.get("rip_folder", "/media/music"),
+        "flac_level": OPTIONS.get("rip_flac_level", 5),
+        "mp3_quality": OPTIONS.get("rip_mp3_quality", "V0"),
+        "opus_bitrate": OPTIONS.get("rip_opus_bitrate", 160),
+    }
+    for key, value in (overrides or {}).items():
+        if key in settings and value not in (None, ""):
+            settings[key] = value
+    return settings
+
+
+def start_rip(overrides=None):
+    settings = rip_settings(overrides)
+    disc = disc_with_identity()
+    cover = cover_art(disc)
+    use_cache = (settings["mode"] != "secure" and OPTIONS.get("read_ahead")
+                 and CACHE.disc_id == disc["disc_id"])
+    if settings["mode"] == "secure" and CACHE.disc_id:
+        CACHE.clear()  # Secure mode reads the drive itself, slowly and carefully.
+    return RIPPER.start(
+        disc, album_metadata(disc), lambda n: track_metadata(disc, n), cover, settings,
+        cache=CACHE if use_cache else None,
+    )
+
+
 def purge_disc_store():
     """Forget every saved disc (titles, covers), on disk and in memory."""
     discstore.purge()
@@ -781,6 +820,9 @@ class SubsonicHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def send_stream(self, song_id, head):
+        if RIPPER.uses_drive:
+            self.send_error(503, "Extraction en cours : lecture indisponible")
+            return
         parsed = subsonic.parse_track_id(song_id)
         try:
             disc = disc_with_identity()  # Tags in the WAV header.
@@ -866,6 +908,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/api/sync":
             send_json(self, sync_music_assistant("demande manuelle"))
             return
+        if self.path.rstrip("/") == "/api/rip":
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                overrides = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                send_json(self, start_rip(overrides if isinstance(overrides, dict) else {}))
+            except (RuntimeError, ValueError) as exc:
+                send_json(self, {"state": "error", "message": str(exc)}, 409)
+            return
+        if self.path.rstrip("/") == "/api/rip/cancel":
+            RIPPER.cancel()
+            send_json(self, RIPPER.status)
+            return
         if self.path.rstrip("/") == "/api/store/purge":
             purge_disc_store()
             send_json(self, discstore.usage())
@@ -883,6 +937,7 @@ class Handler(BaseHTTPRequestHandler):
             status["subsonic_port"] = SUBSONIC_PORT
             status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
             status["disc_store"] = discstore.usage()
+            status["rip"] = dict(RIPPER.status, settings=rip_settings())
             status["music_assistant_sync"] = dict(
                 _sync_status, token_set=bool(OPTIONS.get("music_assistant_token"))
             )
@@ -970,6 +1025,14 @@ et collez-le dans l'option <code>music_assistant_token</code> de l'add-on.</li>
 <p id="sync"></p>
 <button id="resync">Mettre à jour Music Assistant</button>
 <p id="cache"></p>
+<h2>Extraction</h2>
+<div class="row" style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
+<select id="rip-format"><option value="flac">FLAC</option><option value="mp3">MP3</option><option value="opus">Opus</option><option value="wav">WAV</option></select>
+<select id="rip-mode"><option value="secure">Sécurisée (vérifiée, plus lente)</option><option value="fast">Rapide</option></select>
+<button id="rip">Extraire le CD</button>
+<button id="rip-cancel">Annuler</button>
+</div>
+<p id="rip-status"></p>
 <h2>Disques enregistrés</h2>
 <p id="store">…</p>
 <button id="purge">Purger les disques enregistrés</button>
@@ -984,7 +1047,7 @@ et collez-le dans l'option <code>music_assistant_token</code> de l'add-on.</li>
 <script>
 const $=id=>document.getElementById(id);
 const output=$('result'),button=$('identify'),album=$('album'),cover=$('cover'),albumInfo=$('album-info');
-let lastDiscId=null,identifying=false;
+let lastDiscId=null,identifying=false,ripInit=false;
 
 function mb(b){return (b/1048576).toFixed(b<10485760?1:0)+' Mo';}
 function fmt(s){s=Math.round(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
@@ -1044,6 +1107,13 @@ async function pollStatus(){
     +(ra.complete?' (terminé).':(ra.reading_track?' (piste '+ra.reading_track+' en cours).':'.'))
     +(ra.error?' Erreur : '+ra.error:'')
    :'';
+  const rip=data.rip||{};
+  if(!ripInit&&rip.settings){$('rip-format').value=rip.settings.format;$('rip-mode').value=rip.settings.mode;ripInit=true;}
+  $('rip-status').textContent=rip.state==='running'
+   ?rip.message+' — '+rip.percent+' % ('+rip.format.toUpperCase()+', '+(rip.mode==='secure'?'sécurisée':'rapide')+')'
+   :(rip.message||'')+(rip.settings&&rip.state!=='running'?' Destination : '+rip.settings.folder:'');
+  $('rip').disabled=!data.disc_present||rip.state==='running';
+  $('rip-cancel').disabled=rip.state!=='running';
   const sync=data.music_assistant_sync||{};
   $('sync').textContent='Music Assistant : '+(sync.message||'');
   $('hint').textContent=data.disc_present
@@ -1060,6 +1130,13 @@ async function pollStatus(){
  }catch(e){$('status').textContent='Erreur : '+e.message;}
 }
 button.addEventListener('click',identifyDisc);
+$('rip').addEventListener('click',async()=>{
+ $('rip-status').textContent='Démarrage de l’extraction…';
+ const r=await fetch('./api/rip',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({format:$('rip-format').value,mode:$('rip-mode').value})});
+ const d=await r.json();$('rip-status').textContent=d.message;
+});
+$('rip-cancel').addEventListener('click',()=>fetch('./api/rip/cancel',{method:'POST'}));
 $('purge').addEventListener('click',async()=>{
  const r=await fetch('./api/store/purge',{method:'POST'});const d=await r.json();
  $('store').textContent=d.discs+' disque(s), '+mb(d.bytes)+' (titres et pochettes).';
