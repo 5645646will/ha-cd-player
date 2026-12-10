@@ -14,5 +14,26 @@ configuration:
   music_assistant_url:
     name: Music Assistant URL
     description: Leave empty for http://172.30.32.1:8095 (Music Assistant on the same Home Assistant). Otherwise e.g. http://192.168.1.20:8095.
+  read_ahead:
+    name: Read-ahead
+    description: Reads the whole disc into a temporary cache as soon as it is inserted (up to about 700 MB, wiped when the disc changes) for instant start and seeking.
+  rip_format:
+    name: Rip format
+    description: FLAC (lossless), MP3, Opus or WAV.
+  rip_mode:
+    name: Rip mode
+    description: Secure reads with cdparanoia verification (slower, recommended, no playback meanwhile). Fast rips from the read-ahead cache, playback stays available.
+  rip_folder:
+    name: Destination folder
+    description: Inside /media, e.g. /media/music. Layout Artist/Album (year)/NN - Title.
+  rip_flac_level:
+    name: FLAC compression
+    description: 0 (fast) to 8 (smallest files). Sound is identical.
+  rip_mp3_quality:
+    name: MP3 quality
+    description: V0/V2/V4 (variable bitrate, V0 best) or constant 320k/256k/192k.
+  rip_opus_bitrate:
+    name: Opus bitrate (kbit/s)
+    description: 64 to 256. 160 is transparent for most listeners.
 network:
   4040/tcp: Open Subsonic server for Music Assistant (local network)

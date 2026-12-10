@@ -267,11 +267,18 @@ def answer(method, params, library):
     if method == "getInternetRadioStations":
         return {"internetRadioStations": {}}, None
     if method == "getLyrics":
-        return {"lyrics": {}}, None
+        # Lyrics.value is required by clients (py-opensonic): empty, not absent.
+        return {"lyrics": {"value": ""}}, None
     if method == "getLyricsBySongId":
-        return {"lyricsList": {}}, None
+        return {"lyricsList": {"structuredLyrics": []}}, None
     if method == "getPlayQueue":
-        return {}, None
+        return {"playQueue": {"username": params.get("u") or "cd",
+                              "changed": "2000-01-01T00:00:00Z",
+                              "changedBy": "ha-cd-player"}}, None
+    if method == "getBookmarks":
+        return {"bookmarks": {}}, None
+    if method == "getNowPlaying":
+        return {"nowPlaying": {}}, None
     if method == "getScanStatus":
         return {"scanStatus": {"scanning": False, "count": len(songs)}}, None
     if method == "getUser":

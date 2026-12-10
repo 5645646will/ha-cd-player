@@ -17,6 +17,8 @@ RUN apt-get update \
        cd-discid \
        libcdio-utils \
        flac \
+       lame \
+       opus-tools \
        eject \
     && rm -rf /var/lib/apt/lists/*
 

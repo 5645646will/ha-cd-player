@@ -3,6 +3,7 @@ import email.message
 import io
 import os
 import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest import mock
@@ -33,6 +34,10 @@ class FakeResponse(io.BytesIO):
 class MusicBrainzTest(unittest.TestCase):
     def setUp(self):
         main._identify_cache.clear()
+        # Saved disc info must not leak between tests (or onto the machine).
+        patcher = mock.patch.object(main.discstore, "ROOT", tempfile.mkdtemp())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = mock.patch.object(main.time, "sleep")
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
