@@ -25,9 +25,15 @@ BIN = tempfile.mkdtemp()
 shutil.copy(os.path.join(HERE, "fake_cdparanoia"), os.path.join(BIN, "cdparanoia"))
 os.environ["PATH"] = BIN + os.pathsep + os.environ["PATH"]
 os.environ["OPTIONS_FILE"] = os.path.join(BIN, "missing.json")
+os.environ["DISC_STORE"] = os.path.join(BIN, "discs")
+os.environ["READ_AHEAD_DIR"] = os.path.join(BIN, "cache")
 
 import cdaudio  # noqa: E402
+import discstore  # noqa: E402
 import main  # noqa: E402
+import readahead  # noqa: E402
+
+REAL_IDENTIFY = main.identify_with_musicbrainz
 import subsonic  # noqa: E402
 
 try:
@@ -44,19 +50,24 @@ IDENTITY = {"identified": True, "releases": [{
 }]}
 
 
+FAKE_TOC = {"disc_id": DISC, "track_count": 2, "first_track": 1,
+            "offsets": [150, 300], "leadout": 525, "toc": "1 2 525 150 300"}
+
+
 def install_fake_disc():
-    main.read_disc_toc = lambda: {"disc_id": DISC, "track_count": 2}
+    main.read_disc_toc = lambda: dict(FAKE_TOC)
     main.identify_with_musicbrainz = lambda: IDENTITY
     main.forget_disc()
     main.current_disc()
 
 
 class ParsingTests(unittest.TestCase):
-    def test_toc(self):
-        out = subprocess.run(["cdparanoia", "-Q"], capture_output=True, text=True).stderr
-        tracks = cdaudio.parse_cdparanoia_toc(out)
+    def test_tracks_from_toc(self):
+        tracks = main.tracks_from_toc(FAKE_TOC)
         self.assertEqual([t["sectors"] for t in tracks], [150, 225])
+        self.assertEqual([t["number"] for t in tracks], [1, 2])
         self.assertEqual(tracks[1]["begin"], 150)
+        self.assertEqual(tracks[1]["duration_s"], 3.0)
 
     def test_msf(self):
         self.assertEqual(cdaudio.msf(0), "0:00.00")
@@ -212,6 +223,100 @@ class StreamTests(ServerTest):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertAlmostEqual(len(result.stdout) / (44100 * 4), 1.5, places=2)
+
+
+class DirectStreamTests(StreamTests):
+    """Same checks with read-ahead turned off (one cdparanoia per request)."""
+
+    @classmethod
+    def setUpClass(cls):
+        main.OPTIONS["read_ahead"] = False
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        main.OPTIONS["read_ahead"] = True
+        install_fake_disc()
+
+
+class ReadAheadTests(unittest.TestCase):
+    def make_cache(self):
+        root = tempfile.mkdtemp()
+        cache = readahead.DiscCache("/dev/null", root=root)
+        self.addCleanup(shutil.rmtree, root, True)
+        self.addCleanup(cache.clear)
+        return cache
+
+    def collect(self, cache, number, offset, length):
+        out = bytearray()
+        cache.read(number, offset, length, out.extend, timeout=10)
+        return bytes(out)
+
+    def test_whole_disc_is_cached_in_one_pass(self):
+        cache = self.make_cache()
+        cache.start("d", main.tracks_from_toc(FAKE_TOC))
+        data = self.collect(cache, 2, 0, 225 * SECTOR)
+        self.assertEqual(len(data), 225 * SECTOR)
+        self.assertEqual(data[-2:], bytes([2, 224]))
+        cache._thread.join(5)
+        self.assertTrue(cache.status()["complete"])
+
+    def test_jumps_to_requested_track_then_fills_gaps(self):
+        os.environ["FAKE_CDPARANOIA_DELAY"] = "0.01"
+        self.addCleanup(os.environ.pop, "FAKE_CDPARANOIA_DELAY")
+        cache = self.make_cache()
+        cache.start("d", main.tracks_from_toc(FAKE_TOC))
+        # Track 2 is wanted while track 1 is still being read (1.5 s).
+        data = self.collect(cache, 2, 50 * SECTOR, 10 * SECTOR)
+        self.assertEqual(data[:2], bytes([2, 50]))
+        self.assertLess(cache._tracks[0].done, 150 * SECTOR)
+        cache._thread.join(15)
+        status = cache.status()
+        self.assertTrue(status["complete"], status)
+        self.assertEqual(self.collect(cache, 1, 149 * SECTOR, 2)[:2], bytes([1, 149]))
+
+    def test_clear_removes_audio(self):
+        cache = self.make_cache()
+        cache.start("d", main.tracks_from_toc(FAKE_TOC))
+        cache._thread.join(5)
+        cache.clear()
+        self.assertFalse(os.path.exists(os.path.join(cache.root, "disc")))
+
+
+class DiscStoreTests(unittest.TestCase):
+    def test_save_load_usage_purge(self):
+        discstore.purge()
+        discstore.save_identity("abc_-.", {"identified": True})
+        discstore.save_cover("abc_-.", "image/jpeg", b"x" * 100)
+        self.assertEqual(discstore.load_identity("abc_-.")["identified"], True)
+        self.assertEqual(discstore.load_cover("abc_-."), ("image/jpeg", b"x" * 100))
+        usage = discstore.usage()
+        self.assertEqual(usage["discs"], 1)
+        self.assertGreater(usage["bytes"], 100)
+        discstore.purge()
+        self.assertEqual(discstore.usage(), {"discs": 0, "bytes": 0})
+        self.assertIsNone(discstore.load_identity("abc_-."))
+
+    def test_rejects_path_tricks(self):
+        with self.assertRaises(ValueError):
+            discstore.save_identity("../x", {})
+
+    def test_identify_uses_saved_result(self):
+        discstore.purge()
+        discstore.save_identity(DISC, IDENTITY)
+        main._identify_cache.clear()
+        called = []
+        saved = main.musicbrainz_get
+        main.musicbrainz_get = lambda url: called.append(url)
+        try:
+            result = REAL_IDENTIFY()
+        finally:
+            main.musicbrainz_get = saved
+            install_fake_disc()
+            discstore.purge()
+        self.assertEqual(result["releases"][0]["title"], "Album Test")
+        self.assertEqual(called, [])
 
 
 @unittest.skipUnless(libopensonic, "py-opensonic not installed")

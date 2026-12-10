@@ -19,48 +19,6 @@ CHANNELS = 2
 BITS_PER_SAMPLE = 16
 CHUNK_SIZE = SECTOR_BYTES * 16
 
-# "  3.    16503 [03:40.03]    33006 [07:20.06]    no   no  2"
-_TOC_LINE = re.compile(r"^\s*(\d+)\.\s+(\d+)\s+\[[^\]]*\]\s+(\d+)\s+\[")
-
-
-def parse_cdparanoia_toc(output):
-    """Parse `cdparanoia -Q` output (audio tracks only) into track dicts."""
-    tracks = []
-    for line in output.splitlines():
-        match = _TOC_LINE.match(line)
-        if match:
-            number, length, begin = (int(group) for group in match.groups())
-            tracks.append({
-                "number": number,
-                "sectors": length,
-                "begin": begin,
-                "duration_s": round(length / SECTORS_PER_SECOND, 2),
-            })
-    if not tracks:
-        raise RuntimeError("Aucune piste audio trouvée dans la TOC cdparanoia.")
-    return tracks
-
-
-def read_tracks(device):
-    """Return the audio tracks of the inserted disc with sector-exact lengths."""
-    try:
-        completed = subprocess.run(
-            ["cdparanoia", "-d", device, "-Q"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except FileNotFoundError:
-        raise RuntimeError("La commande cdparanoia n'est pas installée.")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Délai dépassé pendant la lecture de la TOC.")
-    # cdparanoia prints the table on stderr.
-    output = (completed.stderr or "") + (completed.stdout or "")
-    if completed.returncode != 0:
-        raise RuntimeError(f"Impossible de lire la TOC : {output.strip()[-300:]}")
-    return parse_cdparanoia_toc(output)
-
-
 def _info_chunk(tags):
     """Build a RIFF LIST/INFO chunk; ffprobe exposes these as title/artist/album."""
     fields = []

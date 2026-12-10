@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
-"""Stand-in for cdparanoia: -Q prints a TOC, -r writes deterministic PCM."""
-import sys
-args = sys.argv[1:]
-TOC = """cdparanoia III release 10.2
-Table of contents (audio tracks only):
-track        length               begin        copy pre ch
-===========================================================
-  1.      150 [00:02.00]        0 [00:00.00]    no   no  2
-  2.      225 [00:03.00]      150 [00:02.00]    no   no  2
-TOTAL     375 [00:05.00]    (audio only)
+"""Stand-in for cdparanoia -r: writes deterministic PCM for a span.
+
+Span "A[m:ss.ff]-B" reads from track A at that offset to the end of track B.
+Every byte pair encodes (track, sector % 256) so tests can check offsets.
+FAKE_CDPARANOIA_DELAY (seconds per sector) slows it down.
 """
-if "-Q" in args:
-    sys.stderr.write(TOC)
-    sys.exit(0)
+import os
+import sys
+import time
+
+LENGTHS = {1: 150, 2: 225}
+args = sys.argv[1:]
 span = args[-2]
-track = int(span.split("[")[0])
-offset = span.split("[")[1].split("]")[0]
+first, _, last = span.partition("-")
+track = int(first.split("[")[0])
+last = int(last.split("[")[0]) if last else track
+offset = first.split("[")[1].split("]")[0] if "[" in first else "0:00.00"
 mins, rest = offset.split(":")
 secs, frames = rest.split(".")
 start = (int(mins) * 60 + int(secs)) * 75 + int(frames)
-length = {1: 150, 2: 225}[track]
+delay = float(os.environ.get("FAKE_CDPARANOIA_DELAY", "0"))
 out = sys.stdout.buffer
-for sector in range(start, length):
-    # Every byte of a sector encodes (track, sector) so tests can check offsets.
-    out.write(bytes([track, sector % 256]) * 1176)
+try:
+    for number in range(track, last + 1):
+        for sector in range(start if number == track else 0, LENGTHS[number]):
+            out.write(bytes([number, sector % 256]) * 1176)
+            if delay:
+                out.flush()
+                time.sleep(delay)
+    out.flush()
+except BrokenPipeError:
+    pass

@@ -18,14 +18,16 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cdaudio
+import discstore
 import musicassistant
+import readahead
 import subsonic
 
 DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -38,6 +40,7 @@ def load_options():
         "paranoia": False,
         "music_assistant_url": "",
         "music_assistant_token": "",
+        "read_ahead": True,
     }
     try:
         with open(OPTIONS_FILE, encoding="utf-8") as handle:
@@ -51,6 +54,11 @@ def load_options():
 
 OPTIONS = load_options()
 READER = cdaudio.DriveReader(DEVICE, paranoia=bool(OPTIONS.get("paranoia")))
+CACHE = readahead.DiscCache(
+    DEVICE,
+    root=os.environ.get("READ_AHEAD_DIR", "/tmp/cd-cache"),
+    paranoia=bool(OPTIONS.get("paranoia")),
+)
 
 # Playback state for the inserted disc (track list, MusicBrainz result,
 # cover), so the drive is not queried again while it streams audio.
@@ -90,27 +98,22 @@ def device_status():
             result["open_error"] = f"{exc.__class__.__name__}: {exc}"
 
         if result["readable"]:
-            if READER.busy and _state["disc_id"]:
-                # Querying the drive now would interrupt playback.
+            try:
+                disc = get_disc()
                 result["disc_present"] = True
-                result["disc_id"] = _state["disc_id"]
-                result["track_count"] = len(_state["tracks"] or [])
-            else:
-                try:
-                    disc = get_disc()
-                    result["disc_present"] = True
-                    result["disc_id"] = disc["disc_id"]
-                    result["track_count"] = disc["track_count"]
-                except NoDiscError:
-                    # An empty drive is a normal state; the UI polls for insertion.
-                    forget_disc()
-                except RuntimeError as exc:
-                    # A disc is in the drive but its TOC could not be read right
-                    # now (spin-up, busy drive). Do not report it as removed.
-                    result["disc_present"] = True
-                    result["disc_error"] = str(exc)
-                result["drive_status"] = DRIVE_STATUS_NAMES.get(_last_drive_status)
-    result["streaming"] = READER.busy
+                result["disc_id"] = disc["disc_id"]
+                result["track_count"] = disc["track_count"]
+            except NoDiscError:
+                # An empty drive is a normal state; the UI polls for insertion.
+                forget_disc()
+            except RuntimeError as exc:
+                # A disc is in the drive but its TOC could not be read right
+                # now (spin-up, busy drive). Do not report it as removed.
+                result["disc_present"] = True
+                result["disc_error"] = str(exc)
+            result["drive_status"] = DRIVE_STATUS_NAMES.get(_last_drive_status)
+    result["streaming"] = READER.busy or CACHE.busy
+    result["read_ahead"] = CACHE.status() if OPTIONS.get("read_ahead") else None
     return result
 
 
@@ -305,30 +308,54 @@ def read_disc_toc():
 
 
 def forget_disc():
+    if CACHE.disc_id:
+        CACHE.clear()
     with _state_lock:
         _state.update(disc_id=None, toc=None, tracks=None, identity=None,
                            identity_at=0.0, cover=None)
 
 
-def current_disc(use_cache_only=False):
-    """TOC and sector-exact track list of the inserted disc (cached)."""
-    if use_cache_only or READER.busy:
-        with _state_lock:
-            if _state["disc_id"] and _state["tracks"]:
-                return dict(_state)
-        if use_cache_only:
-            raise RuntimeError("Aucun CD en mémoire : rechargez la page du lecteur.")
+def tracks_from_toc(toc):
+    """Sector-exact track list from the TOC already read by get_disc().
+
+    Offsets and lead-out are MusicBrainz frames (LBA + 150 lead-in), so a
+    track's length is the next offset (or the lead-out) minus its own.
+    """
+    offsets = toc["offsets"]
+    ends = offsets[1:] + [toc["leadout"]]
+    return [
+        {
+            "number": toc["first_track"] + i,
+            "sectors": end - start,
+            "begin": start - LEAD_IN_FRAMES,
+            "duration_s": round((end - start) / cdaudio.SECTORS_PER_SECOND, 2),
+        }
+        for i, (start, end) in enumerate(zip(offsets, ends))
+    ]
+
+
+def current_disc():
+    """TOC, track list and cached metadata of the inserted disc."""
     toc = get_disc()
     with _state_lock:
-        if _state["disc_id"] == toc["disc_id"] and _state["tracks"]:
-            return dict(_state)
-    with _disc_lock:  # Serialize with the TOC reads in get_disc().
-        tracks = cdaudio.read_tracks(DEVICE)
-    with _state_lock:
         if _state["disc_id"] != toc["disc_id"]:
-            _state.update(identity=None, identity_at=0.0, cover=None)
-        _state.update(disc_id=toc["disc_id"], toc=toc, tracks=tracks)
-        return dict(_state)
+            _state.update(disc_id=toc["disc_id"], toc=toc, tracks=tracks_from_toc(toc),
+                          identity=None, identity_at=0.0, cover=None)
+        disc = dict(_state)
+    if OPTIONS.get("read_ahead") and CACHE.disc_id != disc["disc_id"]:
+        start_read_ahead(disc)
+    return disc
+
+
+def start_read_ahead(disc):
+    try:
+        if not CACHE.has_room(disc["tracks"]):
+            print("[CD Player] Not enough space for read-ahead: direct reading.", flush=True)
+            return
+        CACHE.start(disc["disc_id"], disc["tracks"])
+        print(f"[CD Player] Read-ahead started for {disc['disc_id']}", flush=True)
+    except OSError as exc:
+        print(f"[CD Player] Read-ahead unavailable: {exc}", flush=True)
 
 
 def artist_credit_to_string(credit):
@@ -359,6 +386,10 @@ def identify_with_musicbrainz():
     )
     with _identify_lock:
         cached = _identify_cache.get(disc["disc_id"])
+        if cached is None:
+            cached = discstore.load_identity(disc["disc_id"])
+            if cached is not None:
+                _identify_cache[disc["disc_id"]] = cached
         if cached is not None:
             print("[CD Player] MusicBrainz: résultat en cache.", flush=True)
             return cached
@@ -375,6 +406,10 @@ def identify_with_musicbrainz():
             result = build_identify_result(disc, data)
         if result["identified"]:
             _identify_cache[disc["disc_id"]] = result
+            try:
+                discstore.save_identity(disc["disc_id"], result)
+            except (OSError, ValueError) as exc:
+                print(f"[CD Player] Cannot save disc info: {exc}", flush=True)
         return result
 
 
@@ -538,8 +573,7 @@ def track_metadata(disc, number):
 def disc_with_identity():
     """Current disc with MusicBrainz metadata when it can be had."""
     try:
-        if not READER.busy:
-            identify_cached()
+        identify_cached()
     except RuntimeError as exc:
         print(f"[CD Player] No metadata: {exc}", flush=True)
     return current_disc()
@@ -549,6 +583,12 @@ def cover_art(disc):
     """Front cover bytes from the Cover Art Archive, cached per disc."""
     if disc.get("cover"):
         return disc["cover"]
+    cover = discstore.load_cover(disc["disc_id"])
+    if cover:
+        with _state_lock:
+            if _state["disc_id"] == disc["disc_id"]:
+                _state["cover"] = cover
+        return cover
     url = album_metadata(disc).get("cover_art_url")
     if not url:
         return None
@@ -559,10 +599,24 @@ def cover_art(disc):
     except (urllib.error.URLError, TimeoutError) as exc:
         print(f"[CD Player] Cover art unavailable: {exc}", flush=True)
         return None
+    try:
+        discstore.save_cover(disc["disc_id"], *cover)
+    except (OSError, ValueError) as exc:
+        print(f"[CD Player] Cannot save cover: {exc}", flush=True)
     with _state_lock:
         if _state["disc_id"] == disc["disc_id"]:
             _state["cover"] = cover
     return cover
+
+
+def purge_disc_store():
+    """Forget every saved disc (titles, covers), on disk and in memory."""
+    discstore.purge()
+    with _identify_lock:
+        _identify_cache.clear()
+    with _state_lock:
+        _state.update(identity=None, identity_at=0.0, cover=None)
+    print("[CD Player] Saved disc information purged.", flush=True)
 
 
 _sync_status = {"at": None, "ok": None, "message": "Pas encore de synchronisation."}
@@ -604,8 +658,6 @@ def library_watcher():
         last = None
     while True:
         time.sleep(5)
-        if READER.busy:
-            continue
         try:
             disc_id = current_id()
         except RuntimeError:
@@ -615,7 +667,9 @@ def library_watcher():
         last = disc_id
         if disc_id:
             try:
+                current_disc()  # Starts the read-ahead right away.
                 identify_cached()  # So the sync picks up the real titles.
+                cover_art(current_disc())
             except RuntimeError as exc:
                 print(f"[CD Player] No metadata before sync: {exc}", flush=True)
         sync_music_assistant("CD inséré" if disc_id else "CD retiré")
@@ -790,7 +844,12 @@ class SubsonicHandler(BaseHTTPRequestHandler):
                 if chunk:
                     self.wfile.write(chunk)
 
-            READER.stream(number, sector, remaining + skip, write)
+            if OPTIONS.get("read_ahead") and CACHE.disc_id == disc["disc_id"]:
+                CACHE.read(number, offset, remaining, self.wfile.write)
+            else:
+                READER.stream(number, sector, remaining + skip, write)
+        except RuntimeError as exc:
+            print(f"[CD Player] Stream stopped: {exc}", flush=True)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The player closed the connection (seek, stop, next track).
         self.close_connection = True
@@ -807,6 +866,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/api/sync":
             send_json(self, sync_music_assistant("demande manuelle"))
             return
+        if self.path.rstrip("/") == "/api/store/purge":
+            purge_disc_store()
+            send_json(self, discstore.usage())
+            return
         self.send_error(404)
 
     def do_GET(self):
@@ -819,6 +882,7 @@ class Handler(BaseHTTPRequestHandler):
             status = device_status()
             status["subsonic_port"] = SUBSONIC_PORT
             status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
+            status["disc_store"] = discstore.usage()
             status["music_assistant_sync"] = dict(
                 _sync_status, token_set=bool(OPTIONS.get("music_assistant_token"))
             )
@@ -905,6 +969,10 @@ et collez-le dans l'option <code>music_assistant_token</code> de l'add-on.</li>
 </details>
 <p id="sync"></p>
 <button id="resync">Mettre à jour Music Assistant</button>
+<p id="cache"></p>
+<h2>Disques enregistrés</h2>
+<p id="store">…</p>
+<button id="purge">Purger les disques enregistrés</button>
 <button id="identify">Identifier le CD</button>
 <details><summary>Diagnostic</summary>
 <h2>Lecteur</h2>
@@ -918,6 +986,7 @@ const $=id=>document.getElementById(id);
 const output=$('result'),button=$('identify'),album=$('album'),cover=$('cover'),albumInfo=$('album-info');
 let lastDiscId=null,identifying=false;
 
+function mb(b){return (b/1048576).toFixed(b<10485760?1:0)+' Mo';}
 function fmt(s){s=Math.round(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
 
 async function loadTracks(){
@@ -967,6 +1036,14 @@ async function pollStatus(){
   $('auth').textContent=data.subsonic_password_set
    ?'ceux des options de l’add-on.'
    :'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
+  const store=data.disc_store||{discs:0,bytes:0};
+  $('store').textContent=store.discs+' disque(s), '+mb(store.bytes)+' (titres et pochettes).';
+  const ra=data.read_ahead;
+  $('cache').textContent=ra&&ra.total_bytes
+   ?'Lecture anticipée : '+Math.floor(100*ra.cached_bytes/ra.total_bytes)+' % du disque en mémoire tampon'
+    +(ra.complete?' (terminé).':(ra.reading_track?' (piste '+ra.reading_track+' en cours).':'.'))
+    +(ra.error?' Erreur : '+ra.error:'')
+   :'';
   const sync=data.music_assistant_sync||{};
   $('sync').textContent='Music Assistant : '+(sync.message||'');
   $('hint').textContent=data.disc_present
@@ -983,6 +1060,10 @@ async function pollStatus(){
  }catch(e){$('status').textContent='Erreur : '+e.message;}
 }
 button.addEventListener('click',identifyDisc);
+$('purge').addEventListener('click',async()=>{
+ const r=await fetch('./api/store/purge',{method:'POST'});const d=await r.json();
+ $('store').textContent=d.discs+' disque(s), '+mb(d.bytes)+' (titres et pochettes).';
+});
 $('resync').addEventListener('click',async()=>{
  $('sync').textContent='Music Assistant : demande en cours…';
  try{const r=await fetch('./api/sync',{method:'POST'});const d=await r.json();
