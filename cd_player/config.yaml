@@ -1,5 +1,5 @@
 name: "CD Audio Player"
-version: "0.7.0"
+version: "0.8.0"
 slug: "cd_player"
 description: "USB audio CD playback and FLAC ripping for Home Assistant"
 url: "https://github.com/5645646will/ha-cd-player"
@@ -15,6 +15,8 @@ map:
   - type: media
     read_only: false
     path: /media
+services:
+  - mqtt:want
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:disc
@@ -35,6 +37,7 @@ options:
   rip_flac_level: 5
   rip_mp3_quality: V0
   rip_opus_bitrate: 160
+  ha_entities: true
 schema:
   subsonic_username: str?
   subsonic_password: password?
@@ -48,3 +51,4 @@ schema:
   rip_flac_level: int(0,8)
   rip_mp3_quality: list(V0|V2|V4|320k|256k|192k)
   rip_opus_bitrate: int(64,256)
+  ha_entities: bool

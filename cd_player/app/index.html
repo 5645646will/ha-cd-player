@@ -188,6 +188,7 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
   <li>Dans Music Assistant : <b>Paramètres → Providers → Ajouter → Open Subsonic</b>.</li>
   <li>URL de base : <code>http://127.0.0.1</code>, port : <code id="port">4040</code>, chemin : vide.</li>
   <li>Utilisateur et mot de passe : <span id="auth"></span></li>
+  <li>Entités Home Assistant : <span id="ha"></span></li>
   <li>Pour la mise à jour automatique et la lecture automatique : créez un jeton dans Music Assistant
    (<b>Paramètres → Profil → Jetons d'accès longue durée</b>) et collez-le dans l'option <code>music_assistant_token</code>.</li>
  </ol>
@@ -237,7 +238,7 @@ function renderFormats(){
   const sz=document.createElement('span');sz.className='sz';
   if(state.pcmBytes){const bytes=f.kbps?state.seconds*f.kbps*125:state.pcmBytes*f.ratio;sz.textContent=(f.exact?'':'≈ ')+mb(bytes);}
   b.append(q,sz);
-  b.onclick=()=>{state.format=f.id;renderFormats();};
+  b.onclick=()=>{state.format=f.id;renderFormats();api('./api/settings',{rip_format:f.id}).catch(()=>{});};
   box.append(b);
  }
  $('rip').textContent='Extraire en '+state.format.toUpperCase();
@@ -378,6 +379,8 @@ function renderStatus(d){
  $('auto-hint').textContent=sync.token_set?'':'Nécessite le jeton Music Assistant (option music_assistant_token).';
  const store=d.disc_store||{discs:0,bytes:0};
  $('store').textContent=store.discs+' disque'+(store.discs>1?'s':'')+' · '+mb(store.bytes);
+ const ha=d.ha_entities||{};
+ $('ha').textContent=ha.enabled?(ha.connected?'appareil « Lecteur CD » connecté via MQTT.':(ha.error||'connexion au broker MQTT en cours…')):'désactivées (option ha_entities, ou add-on Mosquitto broker absent).';
  $('port').textContent=d.subsonic_port;
  $('auth').textContent=d.subsonic_password_set?'ceux des options de l’add-on.':'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
  $('diag').textContent=JSON.stringify({status:d,identity:state.identity},null,2);
@@ -419,6 +422,7 @@ $('m-save').onclick=async()=>{
 };
 $('refresh').onclick=async()=>{notice('Interrogation de MusicBrainz…');const d=await act(()=>api('./api/identify/refresh',{}));if(d){state.identity=d;notice(d.message);$('m-tracks').dataset.disc='';renderDisc();}};
 $('rip').onclick=()=>act(async()=>{const d=await api('./api/rip',{format:state.format,mode:$('secure').checked?'secure':'fast'});notice(d.message);poll();});
+$('secure').onchange=()=>api('./api/settings',{rip_secure:$('secure').checked}).catch(()=>{});
 $('rip-cancel').onclick=()=>act(()=>api('./api/rip/cancel',{}));
 $('purge').onclick=()=>act(async()=>{const d=await api('./api/store/purge',{});$('store').textContent=d.discs+' disque(s) · '+mb(d.bytes);},'Disques mémorisés effacés.');
 renderFormats();poll();loadPlayers();setInterval(poll,4000);

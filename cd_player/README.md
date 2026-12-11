@@ -4,7 +4,7 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.7.0 makes the inserted CD a source in Music Assistant:
+Version 0.8.0 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that
@@ -26,6 +26,27 @@ Version 0.7.0 makes the inserted CD a source in Music Assistant:
   are any, and the page has a form to type or correct the titles.
 - **Éjecter** button on the page (refused while a rip is running).
 - Automatic playback when a disc goes in (see below).
+
+## Home Assistant entities
+
+With the **Mosquitto broker** add-on installed (and the MQTT integration set
+up, which Home Assistant offers on its own once Mosquitto runs), the add-on
+creates a **Lecteur CD** device through MQTT discovery. Nothing to configure:
+the broker is found through the Supervisor. Turn it off with `ha_entities: false`.
+
+| Entity | What it does |
+| --- | --- |
+| Disque (sensor) | Aucun disque, Prêt, Lecture, Extraction, Non reconnu. Attributes: artist, album, year, label, track titles, duration… |
+| Artiste, Album, Pistes (sensors) | The disc in the drive. |
+| Pochette (image) | The album cover. |
+| Disque présent, Lecture en cours (binary sensors) | For automations. |
+| Extraction (sensor, %) and État de l'extraction | Rip progress and message. |
+| Lecture anticipée (sensor, %) | Read-ahead progress (diagnostic). |
+| Éjecter, Extraire le CD, Annuler l'extraction, Mettre à jour Music Assistant (buttons) | Same as on the page. |
+| Lecture automatique, Lecture auto seulement si allumé (switches), Lecteur par défaut (select) | Automatic playback settings, shared with the page. |
+| Format d'extraction (select), Extraction sécurisée (switch) | Used by the Extraire button, and preselected on the page. |
+
+"Lecture en cours" is on while Music Assistant is reading a track from the add-on.
 
 ## Automatic playback
 
@@ -91,6 +112,7 @@ Files go to `<rip_folder>/<artist>/<album> (<year>)/NN - <title>.<ext>` (with a
 | `rip_flac_level` | FLAC compression 0-8 (default 5). |
 | `rip_mp3_quality` | `V0`, `V2`, `V4`, `320k`, `256k` or `192k` (default `V0`). |
 | `rip_opus_bitrate` | Opus bitrate in kbit/s, 64-256 (default 160). |
+| `ha_entities` | Create the Home Assistant device over MQTT (default `true`, needs the Mosquitto broker add-on). |
 | `paranoia` | Turn on cdparanoia verification. Safer on scratched discs, but may stutter during playback (default `false`). |
 
 The drive reads one place at a time: starting a new stream stops the previous one.
@@ -102,4 +124,4 @@ The drive reads one place at a time: starting a new stream stops the previous on
 3. Direct CD audio playback as a Music Assistant source (0.4.0).
 4. Secure ripping to `/media/music` (0.6.0).
 5. Edition choice, CD-Text and typed-in titles, eject, automatic playback, new page (0.7.0).
-6. Home Assistant entities: eject button, disc and rip sensors (0.8.0).
+6. Home Assistant entities through MQTT: sensors, eject and rip buttons, settings (0.8.0).

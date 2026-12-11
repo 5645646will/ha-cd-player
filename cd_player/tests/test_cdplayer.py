@@ -470,6 +470,36 @@ class EditionChoiceTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in identity["releases"]], ["manual", "rel-1", "rel-2"])
 
 
+class HaStateTests(unittest.TestCase):
+    def setUp(self):
+        install_fake_disc()
+        main.identify_cached()
+        self.saved = (main.device_status, dict(main.SETTINGS))
+        main.device_status = lambda: {"exists": True, "disc_present": True,
+                                      "disc_id": DISC, "read_ahead": None}
+        main.discstore.SETTINGS_FILE = os.path.join(BIN, "settings.json")
+
+    def tearDown(self):
+        main.device_status = self.saved[0]
+        main.SETTINGS.clear()
+        main.SETTINGS.update(self.saved[1])
+
+    def test_state_from_memory(self):
+        state = main.ha_state()
+        self.assertEqual(state["disc_label"], "Prêt")
+        self.assertEqual(state["album"], "Album Test")
+        self.assertEqual(state["attributes"]["tracks"], ["Première", "Deuxième"])
+        self.assertEqual(state["track_count"], 2)
+
+    def test_settings_from_home_assistant_drive_the_rip(self):
+        main.ha_action("rip_format", "opus")
+        main.ha_action("rip_secure", False)
+        self.assertEqual((main.rip_settings()["format"], main.rip_settings()["mode"]),
+                         ("opus", "fast"))
+        self.assertEqual(main.rip_settings({"format": "wav"})["format"], "wav")  # Page wins.
+        self.assertEqual(main.ha_state()["rip_format"], "opus")
+
+
 class EjectTests(unittest.TestCase):
     def test_refused_while_ripping(self):
         saved = ripper.Ripper.running
