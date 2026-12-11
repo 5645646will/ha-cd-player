@@ -28,7 +28,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -235,6 +235,42 @@ def build_disc(first_track, offsets, leadout, source):
     }
 
 
+CD_TEXT_HEADER_RE = re.compile(r"CD-TEXT for (?:Disc|Track\s+(\d+))\s*:")
+CD_TEXT_FIELD_RE = re.compile(r"^\s+(TITLE|PERFORMER)\s*:\s*(.*?)\s*$")
+
+
+def parse_cd_text(output):
+    """CD-Text from cd-info output: {'album','artist','tracks': {n: {...}}}.
+
+    Only the first language block is used. Returns None without CD-Text.
+    """
+    album = {}
+    tracks = {}
+    current = None
+    seen_disc = False
+    for line in output.splitlines():
+        header = CD_TEXT_HEADER_RE.search(line)
+        if header:
+            if header.group(1) is None:
+                if seen_disc:
+                    break  # Second language: keep the first one.
+                seen_disc = True
+                current = album
+            else:
+                current = tracks.setdefault(int(header.group(1)), {})
+            continue
+        field = CD_TEXT_FIELD_RE.match(line)
+        if field and current is not None and field.group(2):
+            key = "title" if field.group(1) == "TITLE" else "artist"
+            current.setdefault(key, field.group(2))
+        elif line.strip() and not line.startswith((" ", "\t")):
+            current = None  # Any other section ends the CD-Text block.
+    tracks = {n: t for n, t in tracks.items() if t}
+    if not album and not tracks:
+        return None
+    return {"album": album.get("title"), "artist": album.get("artist"), "tracks": tracks}
+
+
 def parse_cd_info_output(output):
     """Build the MusicBrainz TOC from the cd-info track list (LSN values)."""
     tracks = []
@@ -263,6 +299,7 @@ def parse_cd_info_output(output):
         "cd-info",
     )
     disc["data_tracks_skipped"] = data_tracks_skipped
+    disc["cd_text"] = parse_cd_text(output)
     return disc
 
 
@@ -383,7 +420,7 @@ def identify_with_musicbrainz():
     disc = get_disc()
     query = urllib.parse.urlencode({
         "toc": disc["toc"],
-        "inc": "artists+recordings",
+        "inc": "artists+recordings+labels",
         "fmt": "json",
         "cdstubs": "no",
     })
@@ -399,20 +436,25 @@ def identify_with_musicbrainz():
             cached = discstore.load_identity(disc["disc_id"])
             if cached is not None:
                 _identify_cache[disc["disc_id"]] = cached
-        if cached is not None:
+        if cached is not None and "selected" in cached:
             print("[CD Player] MusicBrainz: résultat en cache.", flush=True)
             return cached
+        # Saved before 0.7.0 (no edition choice, disc of a set picked by track
+        # count only): ask again, keeping the old answer if MusicBrainz fails.
+        stale = cached
         print(f"[CD Player] MusicBrainz URL: {url}", flush=True)
-        data = musicbrainz_get(url)
+        try:
+            data = musicbrainz_get(url)
+        except RuntimeError:
+            if stale is not None:
+                return stale
+            raise
         if data is None:
-            result = {
-                "identified": False,
-                "message": "Aucune correspondance MusicBrainz pour ce CD.",
-                "disc": disc,
-                "releases": [],
-            }
+            result = unidentified_result(disc)
         else:
             result = build_identify_result(disc, data)
+        if not result["identified"] and stale is not None:
+            return stale
         if result["identified"]:
             _identify_cache[disc["disc_id"]] = result
             try:
@@ -474,18 +516,28 @@ def musicbrainz_get(url):
     raise RuntimeError("MusicBrainz n'a pas répondu.")
 
 
+def pick_medium(media_list, disc):
+    """The medium of a release that is this disc.
+
+    MusicBrainz lists the disc IDs attached to each medium: that is the sure
+    match (a double album has two media, often with the same track count).
+    Fall back to the track count, then to the first medium.
+    """
+    for media in media_list:
+        if any(d.get("id") == disc["disc_id"] for d in media.get("discs") or []):
+            return media, True
+    for media in media_list:
+        if len(media.get("tracks") or []) == disc["track_count"]:
+            return media, False
+    return (media_list[0] if media_list else {}), False
+
+
 def build_identify_result(disc, data):
     releases = []
     for release in data.get("releases", []):
         artist = artist_credit_to_string(release.get("artist-credit"))
         media_list = release.get("media", [])
-        matching_media = next(
-            (
-                media for media in media_list
-                if len(media.get("tracks", [])) == disc["track_count"]
-            ),
-            media_list[0] if media_list else {},
-        )
+        matching_media, exact = pick_medium(media_list, disc)
 
         tracks = []
         for track in matching_media.get("tracks", []):
@@ -499,15 +551,25 @@ def build_identify_result(disc, data):
                 "title": track.get("title") or recording.get("title"),
                 "artist": track_artist or artist,
                 "length_ms": track.get("length") or recording.get("length"),
+                "recording_id": recording.get("id"),
             })
 
+        label_info = next(iter(release.get("label-info") or []), {}) or {}
         releases.append({
             "id": release.get("id"),
+            "source": "musicbrainz",
             "title": release.get("title"),
             "artist": artist,
             "date": release.get("date"),
             "country": release.get("country"),
             "barcode": release.get("barcode"),
+            "label": (label_info.get("label") or {}).get("name"),
+            "catalog_number": label_info.get("catalog-number"),
+            "format": matching_media.get("format"),
+            "disc_number": matching_media.get("position"),
+            "disc_count": len(media_list) or None,
+            "disc_title": matching_media.get("title") or None,
+            "exact_match": exact,
             "cover_art_url": (
                 f"https://coverartarchive.org/release/{release.get('id')}/front-500"
                 if release.get("id") else None
@@ -515,18 +577,127 @@ def build_identify_result(disc, data):
             "track_count": len(tracks),
             "tracks": tracks,
         })
+    # Editions that really carry this disc first, keeping MusicBrainz' order.
+    releases.sort(key=lambda r: not r["exact_match"])
 
+    if not releases:
+        return unidentified_result(disc)
     return {
-        "identified": bool(releases),
-        "message": (
-            f"{len(releases)} édition(s) trouvée(s) dans MusicBrainz."
-            if releases else "Aucune édition trouvée dans MusicBrainz."
-        ),
+        "identified": True,
+        "message": f"{len(releases)} édition(s) trouvée(s) dans MusicBrainz.",
         "disc": disc,
         "releases": releases,
+        "selected": releases[0]["id"],
     }
 
 
+def cd_text_release(disc):
+    """A release built from the disc's CD-Text (`disc` = its TOC), or None."""
+    cd_text = disc.get("cd_text")
+    if not cd_text:
+        return None
+    tracks = []
+    for number in range(disc["first_track"], disc["last_track"] + 1):
+        info = cd_text["tracks"].get(number) or cd_text["tracks"].get(str(number)) or {}
+        tracks.append({"position": number, "title": info.get("title"),
+                       "artist": info.get("artist") or cd_text.get("artist")})
+    return {"id": "cdtext", "source": "cdtext", "title": cd_text.get("album"),
+            "artist": cd_text.get("artist"), "date": None, "cover_art_url": None,
+            "track_count": len(tracks), "tracks": tracks}
+
+
+def unidentified_result(disc):
+    release = cd_text_release(disc)
+    return {
+        "identified": False,
+        "message": "Aucune correspondance MusicBrainz pour ce CD."
+                   + (" Titres lus dans le CD-Text." if release else ""),
+        "disc": disc,
+        "releases": [release] if release else [],
+        "selected": "cdtext" if release else None,
+    }
+
+
+def manual_release(disc, entry):  # `disc` = its TOC
+    """A release typed in on the page for a disc MusicBrainz doesn't know."""
+    def text(value, limit=200):
+        return str(value or "").strip()[:limit] or None
+
+    titles = entry.get("tracks") if isinstance(entry.get("tracks"), list) else []
+    year = text(entry.get("year"), 10)
+    tracks = []
+    for i, number in enumerate(range(disc["first_track"], disc["last_track"] + 1)):
+        title = text(titles[i]) if i < len(titles) else None
+        tracks.append({"position": number, "title": title, "artist": text(entry.get("artist"))})
+    return {"id": "manual", "source": "manual", "title": text(entry.get("album")),
+            "artist": text(entry.get("artist")), "date": year, "cover_art_url": None,
+            "track_count": len(tracks), "tracks": tracks}
+
+
+def save_disc_identity(disc_id, identity):
+    with _identify_lock:
+        _identify_cache[disc_id] = identity
+    with _state_lock:
+        if _state["disc_id"] == disc_id:
+            _state.update(identity=identity, identity_at=time.time(), cover=None)
+    try:
+        discstore.save_identity(disc_id, identity)
+    except (OSError, ValueError) as exc:
+        print(f"[CD Player] Cannot save disc info: {exc}", flush=True)
+
+
+def select_release(release_id):
+    """Use another edition (or the typed-in entry) for the inserted disc."""
+    identity = dict(identify_cached())
+    disc = current_disc()
+    if not any(r.get("id") == release_id for r in identity.get("releases") or []):
+        raise RuntimeError("Édition inconnue pour ce disque.")
+    if identity.get("selected") != release_id:
+        identity["selected"] = release_id
+        discstore.delete_cover(disc["disc_id"])
+        save_disc_identity(disc["disc_id"], identity)
+    return identity
+
+
+def save_manual_entry(entry):
+    """Store titles typed in on the page and use them for this disc."""
+    disc = current_disc()
+    identity = dict(identify_cached())
+    release = manual_release(disc["toc"], entry)
+    releases = [r for r in identity.get("releases") or [] if r.get("id") != "manual"]
+    identity.update(releases=[release] + releases, selected="manual", identified=True,
+                    message="Titres saisis à la main.")
+    discstore.delete_cover(disc["disc_id"])
+    save_disc_identity(disc["disc_id"], identity)
+    return identity
+
+
+def refresh_identity():
+    """Ask MusicBrainz again, keeping a typed-in entry and the chosen edition."""
+    disc = current_disc()
+    previous = disc.get("identity") or discstore.load_identity(disc["disc_id"]) or {}
+    with _identify_lock:
+        _identify_cache.pop(disc["disc_id"], None)
+    discstore.delete_identity(disc["disc_id"])
+    with _state_lock:
+        if _state["disc_id"] == disc["disc_id"]:
+            _state.update(identity=None, identity_at=0.0)
+    identity = dict(identify_with_musicbrainz())
+    manual = [r for r in previous.get("releases") or [] if r.get("id") == "manual"]
+    if manual:
+        identity["releases"] = manual + [
+            r for r in identity.get("releases") or [] if r.get("id") != "cdtext"]
+        identity["identified"] = True
+    ids = [r.get("id") for r in identity.get("releases") or []]
+    if previous.get("selected") in ids:
+        identity["selected"] = previous["selected"]
+    if identity.get("identified"):
+        save_disc_identity(disc["disc_id"], identity)
+    else:
+        with _state_lock:
+            if _state["disc_id"] == disc["disc_id"]:
+                _state.update(identity=identity, identity_at=time.time())
+    return identity
 
 
 def identify_cached():
@@ -550,17 +721,27 @@ def identify_cached():
 
 
 def release_of(disc):
-    return ((disc.get("identity") or {}).get("releases") or [None])[0]
+    """The edition in use: the one chosen on the page, else the best match."""
+    identity = disc.get("identity") or {}
+    releases = identity.get("releases") or []
+    selected = identity.get("selected")
+    for release in releases:
+        if release.get("id") == selected:
+            return release
+    return releases[0] if releases else cd_text_release(disc.get("toc") or disc)
 
 
 def album_metadata(disc):
     release = release_of(disc) or {}
+    musicbrainz = release.get("source", "musicbrainz") == "musicbrainz"
     return {
         "album": release.get("title"),
         "artist": release.get("artist"),
         "date": release.get("date"),
-        "release_id": release.get("id"),
+        "release_id": release.get("id") if musicbrainz else None,
         "cover_art_url": release.get("cover_art_url"),
+        "disc_number": release.get("disc_number"),
+        "disc_count": release.get("disc_count"),
     }
 
 
@@ -658,6 +839,93 @@ def purge_disc_store():
     print("[CD Player] Saved disc information purged.", flush=True)
 
 
+CDROMEJECT = 0x5309
+CDROM_LOCKDOOR = 0x5329
+
+
+def eject_disc():
+    """Stop every read of the drive and open the tray."""
+    if RIPPER.running:
+        raise RuntimeError("Extraction en cours : annulez-la avant d'éjecter le disque.")
+    READER.stop()
+    forget_disc()  # Also stops the read-ahead and deletes its cache.
+    with _disc_lock:
+        try:
+            subprocess.run(["eject", DEVICE], check=True, capture_output=True,
+                           text=True, timeout=20)
+        except (FileNotFoundError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired) as exc:
+            print(f"[CD Player] eject command failed ({exc}), trying ioctl.", flush=True)
+            try:
+                fd = os.open(DEVICE, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    try:
+                        fcntl.ioctl(fd, CDROM_LOCKDOOR, 0)
+                    except OSError:
+                        pass
+                    fcntl.ioctl(fd, CDROMEJECT)
+                finally:
+                    os.close(fd)
+            except OSError as err:
+                raise RuntimeError(f"Impossible d'éjecter le disque : {err}")
+    print("[CD Player] Disc ejected.", flush=True)
+    return {"ok": True, "message": "Disque éjecté."}
+
+
+SETTINGS = {"autoplay": False, "autoplay_player": "", "autoplay_only_if_on": True}
+SETTINGS.update({k: v for k, v in discstore.load_settings().items() if k in SETTINGS})
+
+
+def update_settings(changes):
+    if "autoplay" in changes:
+        SETTINGS["autoplay"] = bool(changes["autoplay"])
+    if "autoplay_only_if_on" in changes:
+        SETTINGS["autoplay_only_if_on"] = bool(changes["autoplay_only_if_on"])
+    if "autoplay_player" in changes:
+        SETTINGS["autoplay_player"] = str(changes["autoplay_player"] or "")[:200]
+    discstore.save_settings(SETTINGS)
+    return SETTINGS
+
+
+def music_assistant_client():
+    token = (OPTIONS.get("music_assistant_token") or "").strip()
+    if not token:
+        raise RuntimeError("Jeton Music Assistant non configuré (option music_assistant_token).")
+    return musicassistant.MusicAssistant(OPTIONS.get("music_assistant_url"), token)
+
+
+_autoplay_status = {"at": None, "ok": None, "message": ""}
+
+
+def autoplay(disc_id):
+    """Play the new disc on the default player, if the page asks for it."""
+    if not SETTINGS.get("autoplay") or not SETTINGS.get("autoplay_player"):
+        return
+    if RIPPER.uses_drive:
+        _autoplay_status.update(at=time.time(), ok=False,
+                                message="Lecture auto ignorée : extraction en cours.")
+        return
+    try:
+        client = music_assistant_client()
+        player_id = SETTINGS["autoplay_player"]
+        player = next((p for p in client.players() if p["id"] == player_id), None)
+        if player is None:
+            raise RuntimeError("Lecteur par défaut introuvable dans Music Assistant.")
+        if SETTINGS.get("autoplay_only_if_on") and not musicassistant.player_is_on(player):
+            _autoplay_status.update(
+                at=time.time(), ok=None,
+                message=f"Lecture auto ignorée : {player['name']} est éteint.")
+            print(f"[CD Player] Autoplay skipped: {player['name']} is off.", flush=True)
+            return
+        client.play_album(player_id, f"al-{disc_id}")
+        _autoplay_status.update(at=time.time(), ok=True,
+                                message=f"Lecture lancée sur {player['name']}.")
+        print(f"[CD Player] Autoplay on {player['name']}.", flush=True)
+    except RuntimeError as exc:
+        _autoplay_status.update(at=time.time(), ok=False, message=f"Lecture auto : {exc}")
+        print(f"[CD Player] Autoplay failed: {exc}", flush=True)
+
+
 _sync_status = {"at": None, "ok": None, "message": "Pas encore de synchronisation."}
 
 
@@ -712,6 +980,8 @@ def library_watcher():
             except RuntimeError as exc:
                 print(f"[CD Player] No metadata before sync: {exc}", flush=True)
         sync_music_assistant("CD inséré" if disc_id else "CD retiré")
+        if disc_id:
+            autoplay(disc_id)
 
 
 def send_json(handler, payload, status=200):
@@ -924,7 +1194,34 @@ class Handler(BaseHTTPRequestHandler):
             purge_disc_store()
             send_json(self, discstore.usage())
             return
-        self.send_error(404)
+        actions = {
+            "/api/eject": lambda body: eject_disc(),
+            "/api/release": lambda body: self.after_change(
+                select_release(str(body.get("id") or ""))),
+            "/api/manual": lambda body: self.after_change(save_manual_entry(body)),
+            "/api/identify/refresh": lambda body: self.after_change(refresh_identity()),
+            "/api/settings": lambda body: update_settings(body),
+        }
+        action = actions.get(self.path.rstrip("/"))
+        if action is None:
+            self.send_error(404)
+            return
+        try:
+            length = min(int(self.headers.get("Content-Length") or 0), 1 << 16)
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+            send_json(self, action(body))
+        except (RuntimeError, ValueError, OSError) as exc:
+            send_json(self, {"ok": False, "message": str(exc)}, 409)
+
+    @staticmethod
+    def after_change(identity):
+        """New titles for the disc: let Music Assistant pick them up."""
+        threading.Thread(
+            target=sync_music_assistant, args=("titres modifiés",), daemon=True
+        ).start()
+        return identity
 
     def do_GET(self):
         # Keep the add-on UI accessible only through Home Assistant Ingress.
@@ -941,7 +1238,33 @@ class Handler(BaseHTTPRequestHandler):
             status["music_assistant_sync"] = dict(
                 _sync_status, token_set=bool(OPTIONS.get("music_assistant_token"))
             )
+            status["settings"] = SETTINGS
+            status["autoplay"] = _autoplay_status
+            status["version"] = VERSION
             send_json(self, status)
+            return
+
+        if self.path in ("/api/players", "/api/players/"):
+            try:
+                send_json(self, {"players": music_assistant_client().players()})
+            except RuntimeError as exc:
+                send_json(self, {"players": [], "error": str(exc)}, 200)
+            return
+
+        if self.path.startswith("/api/cover"):
+            try:
+                cover = cover_art(disc_with_identity())
+            except RuntimeError:
+                cover = None
+            if not cover:
+                self.send_error(404, "No cover art")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", cover[0])
+            self.send_header("Content-Length", str(len(cover[1])))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(cover[1])
             return
 
         if self.path in ("/api/tracks", "/api/tracks/"):
@@ -984,172 +1307,9 @@ class Handler(BaseHTTPRequestHandler):
         print("[HTTP] " + fmt % args, flush=True)
 
 
-INDEX_HTML = """<!doctype html>
-<html lang="fr">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CD Player</title>
-<style>
-body{font:16px system-ui;max-width:850px;margin:3rem auto;padding:0 1rem;background:#111827;color:#f9fafb}
-main{background:#1f2937;padding:1.5rem;border-radius:12px}
-button{background:#374151;color:white;border:0;border-radius:8px;padding:.8rem 1rem;font-size:1rem;cursor:pointer}
-button:disabled{opacity:.6;cursor:wait}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#111827;padding:1rem;border-radius:8px}
-table{width:100%;border-collapse:collapse;margin:1rem 0}
-td{padding:.4rem;border-bottom:1px solid #374151}
-td.num,td.dur{color:#9ca3af;width:3.5rem}
-code{background:#111827;padding:.1rem .3rem;border-radius:4px}
-details{margin-top:1.5rem}
-</style>
-</head>
-<body><main>
-<h1>CD Audio Player</h1>
-<div id="album" style="display:none;align-items:flex-start;gap:1rem;margin:1rem 0">
-<img id="cover" alt="Pochette de l'album" style="width:180px;max-width:40%;border-radius:8px">
-<div id="album-info"></div>
-</div>
-<p id="hint">En attente d'un CD audio.</p>
-<table id="tracks"></table>
-<details id="setup"><summary>Ajouter le CD comme source dans Music Assistant</summary>
-<ol>
-<li>Dans Music Assistant : <b>Paramètres → Providers → Ajouter → Open Subsonic</b>.</li>
-<li>URL de base : <code>http://127.0.0.1</code> (Music Assistant sur le même Home Assistant), port : <code id="port">4040</code>, chemin : vide.</li>
-<li>Utilisateur et mot de passe : <span id="auth"></span></li>
-<li>Le CD apparaît comme un album : choisissez-le et vos enceintes dans Music Assistant.</li>
-<li>Pour que Music Assistant se mette à jour tout seul quand vous changez de CD :
-créez un jeton dans Music Assistant (<b>Paramètres → Profil → Jetons d'accès longue durée</b>)
-et collez-le dans l'option <code>music_assistant_token</code> de l'add-on.</li>
-</ol>
-</details>
-<p id="sync"></p>
-<button id="resync">Mettre à jour Music Assistant</button>
-<p id="cache"></p>
-<h2>Extraction</h2>
-<div class="row" style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
-<select id="rip-format"><option value="flac">FLAC</option><option value="mp3">MP3</option><option value="opus">Opus</option><option value="wav">WAV</option></select>
-<select id="rip-mode"><option value="secure">Sécurisée (vérifiée, plus lente)</option><option value="fast">Rapide</option></select>
-<button id="rip">Extraire le CD</button>
-<button id="rip-cancel">Annuler</button>
-</div>
-<p id="rip-status"></p>
-<h2>Disques enregistrés</h2>
-<p id="store">…</p>
-<button id="purge">Purger les disques enregistrés</button>
-<button id="identify">Identifier le CD</button>
-<details><summary>Diagnostic</summary>
-<h2>Lecteur</h2>
-<pre id="status">Chargement…</pre>
-<h2>MusicBrainz</h2>
-<pre id="result">En attente d'un CD audio.</pre>
-</details>
-</main>
-<script>
-const $=id=>document.getElementById(id);
-const output=$('result'),button=$('identify'),album=$('album'),cover=$('cover'),albumInfo=$('album-info');
-let lastDiscId=null,identifying=false,ripInit=false;
-
-function mb(b){return (b/1048576).toFixed(b<10485760?1:0)+' Mo';}
-function fmt(s){s=Math.round(s);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}
-
-async function loadTracks(){
- const table=$('tracks');
- try{
-  const r=await fetch('./api/tracks',{cache:'no-store'});
-  const data=await r.json();
-  if(!r.ok)throw new Error(data.error);
-  table.innerHTML='';
-  for(const t of data.tracks){
-   const tr=table.insertRow();
-   tr.insertCell().textContent=t.number;tr.cells[0].className='num';
-   tr.insertCell().textContent=[t.title,t.artist].filter(Boolean).join(' — ');
-   tr.insertCell().textContent=fmt(t.duration_s);tr.cells[2].className='dur';
-  }
- }catch(e){table.innerHTML='';}
-}
-
-async function identifyDisc(){
- if(identifying)return;
- identifying=true;button.disabled=true;
- output.textContent='Lecture du CD et interrogation de MusicBrainz…';
- try{
-  const response=await fetch('./api/identify');
-  const data=await response.json();
-  if(!response.ok)throw new Error(data.error||'Erreur d’identification');
-  output.textContent=JSON.stringify(data,null,2);
-  const release=(data.releases||[])[0];
-  if(release){
-   albumInfo.textContent=[release.title,release.artist,release.date,release.country].filter(Boolean).join(' — ');
-   if(release.cover_art_url){
-    cover.onload=()=>{album.style.display='flex';};
-    cover.onerror=()=>{album.style.display='none';};
-    cover.src=release.cover_art_url;
-   }
-  }else{album.style.display='none';}
- }catch(e){output.textContent='Erreur : '+e.message;}
- finally{identifying=false;button.disabled=false;loadTracks();}
-}
-
-async function pollStatus(){
- try{
-  const response=await fetch('./api/status',{cache:'no-store'});
-  const data=await response.json();
-  $('status').textContent=JSON.stringify(data,null,2);
-  $('port').textContent=data.subsonic_port;
-  $('auth').textContent=data.subsonic_password_set
-   ?'ceux des options de l’add-on.'
-   :'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
-  const store=data.disc_store||{discs:0,bytes:0};
-  $('store').textContent=store.discs+' disque(s), '+mb(store.bytes)+' (titres et pochettes).';
-  const ra=data.read_ahead;
-  $('cache').textContent=ra&&ra.total_bytes
-   ?'Lecture anticipée : '+Math.floor(100*ra.cached_bytes/ra.total_bytes)+' % du disque en mémoire tampon'
-    +(ra.complete?' (terminé).':(ra.reading_track?' (piste '+ra.reading_track+' en cours).':'.'))
-    +(ra.error?' Erreur : '+ra.error:'')
-   :'';
-  const rip=data.rip||{};
-  if(!ripInit&&rip.settings){$('rip-format').value=rip.settings.format;$('rip-mode').value=rip.settings.mode;ripInit=true;}
-  $('rip-status').textContent=rip.state==='running'
-   ?rip.message+' — '+rip.percent+' % ('+rip.format.toUpperCase()+', '+(rip.mode==='secure'?'sécurisée':'rapide')+')'
-   :(rip.message||'')+(rip.settings&&rip.state!=='running'?' Destination : '+rip.settings.folder:'');
-  $('rip').disabled=!data.disc_present||rip.state==='running';
-  $('rip-cancel').disabled=rip.state!=='running';
-  const sync=data.music_assistant_sync||{};
-  $('sync').textContent='Music Assistant : '+(sync.message||'');
-  $('hint').textContent=data.disc_present
-   ?(data.streaming?'Lecture en cours depuis Music Assistant.':'CD prêt : lancez la lecture depuis Music Assistant.')
-   :'En attente d’un CD audio.';
-  if(data.disc_present&&data.disc_id&&data.disc_id!==lastDiscId){
-   lastDiscId=data.disc_id;
-   loadTracks();
-   identifyDisc();
-  }else if(!data.disc_present){
-   lastDiscId=null;album.style.display='none';$('tracks').innerHTML='';
-   output.textContent='En attente d’un CD audio.';
-  }
- }catch(e){$('status').textContent='Erreur : '+e.message;}
-}
-button.addEventListener('click',identifyDisc);
-$('rip').addEventListener('click',async()=>{
- $('rip-status').textContent='Démarrage de l’extraction…';
- const r=await fetch('./api/rip',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({format:$('rip-format').value,mode:$('rip-mode').value})});
- const d=await r.json();$('rip-status').textContent=d.message;
-});
-$('rip-cancel').addEventListener('click',()=>fetch('./api/rip/cancel',{method:'POST'}));
-$('purge').addEventListener('click',async()=>{
- const r=await fetch('./api/store/purge',{method:'POST'});const d=await r.json();
- $('store').textContent=d.discs+' disque(s), '+mb(d.bytes)+' (titres et pochettes).';
-});
-$('resync').addEventListener('click',async()=>{
- $('sync').textContent='Music Assistant : demande en cours…';
- try{const r=await fetch('./api/sync',{method:'POST'});const d=await r.json();
-  $('sync').textContent='Music Assistant : '+d.message;}
- catch(e){$('sync').textContent='Music Assistant : '+e.message;}
-});
-pollStatus();
-setInterval(pollStatus,4000);
-</script></body></html>"""
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"),
+          encoding="utf-8") as _page:
+    INDEX_HTML = _page.read()
 
 
 def serve(port, handler):

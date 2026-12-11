@@ -115,6 +115,7 @@ class DiscCache:
                 "cached_bytes": done,
                 "total_bytes": total,
                 "complete": bool(self._tracks) and done >= total,
+                "tracks_cached": [t.number for t in self._tracks if t.complete],
                 "error": self.error,
             }
 

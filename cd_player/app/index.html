@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CD Player</title>
+<style>
+:root{--bg:#0f1419;--card:#161b22;--line:#262c34;--line2:#30363d;--text:#e6edf3;--muted:#9aa4b2;--accent:#f59e0b;--ok:#86efac;--warn:#fcd34d;--info:#7dd3fc}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1120px;margin:0 auto;padding:24px;display:flex;flex-direction:column;gap:20px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:12px}
+h1{margin:0;font-size:22px}
+h2{margin:0;font-size:30px;line-height:1.15}
+h3{margin:0;font-size:16px}
+.pill{font-size:13px;padding:4px 10px;border-radius:999px;background:#1f2630;color:var(--muted)}
+.pill.ok{background:#12321f;color:var(--ok)}.pill.warn{background:#3a2a0c;color:var(--warn)}.pill.info{background:#0f2a3a;color:var(--info)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px}
+.row{display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start}
+.main-col{flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px}
+.side{flex:1 1 340px;min-width:0;display:flex;flex-direction:column;gap:20px}
+.stack{display:flex;flex-direction:column;gap:12px}
+.muted{color:var(--muted)}.small{font-size:13px}
+button,select,input{font:inherit;color:var(--text)}
+button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:var(--card);cursor:pointer}
+button:hover:not(:disabled){border-color:#4b5563}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#0f1419;font-weight:600}
+button.light{background:var(--text);border-color:var(--text);color:#0f1419;font-weight:600;display:flex;align-items:center;gap:8px}
+button.link{background:none;border:0;padding:0;min-height:0;color:var(--info);text-decoration:underline}
+select,input[type=text]{min-height:44px;padding:0 12px;border-radius:10px;border:1px solid var(--line2);background:var(--bg);width:100%}
+label.check{display:flex;align-items:center;gap:10px;cursor:pointer}
+input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent)}
+.hero{display:flex;flex-wrap:wrap;gap:24px;padding:24px}
+.cover{width:240px;height:240px;border-radius:12px;background:#2b2f3a;flex-shrink:0;object-fit:cover;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.hero-info{flex:999 1 380px;min-width:0;display:flex;flex-direction:column;gap:14px}
+.badges{display:flex;flex-wrap:wrap;gap:8px}
+.bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.bar>div{height:100%;background:var(--accent);width:0;transition:width .5s}
+.tracks{padding:8px 0}
+.tracks h3{margin:12px 20px}
+.track{display:flex;align-items:center;gap:14px;padding:11px 20px;border-top:1px solid #21262d}
+.track .n{width:24px;text-align:right;color:var(--muted)}
+.track .t{flex:1;min-width:0}
+.track .a{font-size:13px;color:var(--muted)}
+.track .d{color:var(--muted);font-variant-numeric:tabular-nums}
+.track .s{width:74px;text-align:right;font-size:12px;color:#8b949e}
+.track .s.now{color:var(--accent)}
+.formats{display:flex;flex-direction:column;gap:8px}
+.fmt{display:flex;align-items:center;gap:12px;text-align:left;min-height:56px;padding:8px 12px;width:100%}
+.fmt[aria-pressed=true]{border-color:var(--accent);background:#2a2110}
+.fmt .q{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.fmt b{font-size:15px}.fmt .tag{font-size:12px;font-weight:500;margin-left:6px}
+.tag.lossless{color:var(--ok)}.tag.lossy{color:var(--warn)}
+.fmt .sz{font-variant-numeric:tabular-nums;white-space:nowrap}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:13px;color:var(--muted)}
+.mtrack{display:flex;align-items:center;gap:12px}
+.mtrack span{width:28px;text-align:right;color:var(--muted)}
+.mtrack em{width:52px;text-align:right;color:var(--muted);font-style:normal;font-variant-numeric:tabular-nums}
+.actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end}
+.empty{text-align:center;padding:64px 24px}
+.empty svg{opacity:.5}
+details summary{cursor:pointer}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:12px;border-radius:8px;font-size:12px;max-height:400px;overflow:auto}
+code{background:var(--bg);padding:1px 5px;border-radius:4px}
+.hidden{display:none!important}
+@media (max-width:600px){.wrap{padding:14px}.hero{padding:16px}.cover{width:100%;height:auto;aspect-ratio:1}.track .s{width:auto}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+ <div class="brand">
+  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2.5"/></svg>
+  <h1>CD Player</h1>
+  <span id="pill" class="pill">Chargement…</span>
+ </div>
+ <div style="display:flex;gap:8px;flex-wrap:wrap">
+  <button id="resync">Mettre à jour Music Assistant</button>
+  <button id="eject" class="light"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 15l7-8 7 8z"/><path d="M5 19h14"/></svg>Éjecter</button>
+ </div>
+</header>
+<p id="notice" class="small muted hidden" role="status"></p>
+
+<section id="empty" class="card empty">
+ <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2.5"/></svg>
+ <h2 style="margin-top:12px">Insérez un CD audio</h2>
+ <p class="muted">Il apparaîtra ici et dans Music Assistant.</p>
+</section>
+
+<div id="disc" class="stack hidden" style="gap:20px">
+
+ <section class="card hero">
+  <img id="cover" class="cover hidden" alt="Pochette de l'album">
+  <div id="nocover" class="cover">Pas de pochette</div>
+  <div class="hero-info">
+   <div>
+    <div id="artist" class="muted"></div>
+    <h2 id="album"></h2>
+    <div id="meta" class="small muted" style="margin-top:6px"></div>
+   </div>
+   <div id="edition-box" class="field hidden" style="max-width:520px">
+    <label for="edition" id="edition-label">Édition MusicBrainz</label>
+    <select id="edition"></select>
+   </div>
+   <div class="badges small">
+    <span id="b-ma" class="pill info hidden"></span>
+    <span id="b-auto" class="pill hidden"></span>
+   </div>
+   <div id="ra" class="stack hidden" style="gap:6px;max-width:520px">
+    <div class="small muted" style="display:flex;justify-content:space-between"><span>Lecture anticipée</span><span id="ra-pct"></span></div>
+    <div class="bar"><div id="ra-bar"></div></div>
+   </div>
+   <div><button id="edit-titles" class="link">Corriger les titres</button></div>
+  </div>
+ </section>
+
+ <section id="manual" class="card stack hidden" style="gap:18px">
+  <div class="stack" style="gap:6px">
+   <h3 id="manual-title">Saisir les titres</h3>
+   <p id="manual-hint" class="small muted" style="margin:0"></p>
+  </div>
+  <div class="grid3">
+   <div class="field"><label for="m-artist">Artiste</label><input type="text" id="m-artist"></div>
+   <div class="field"><label for="m-album">Album</label><input type="text" id="m-album"></div>
+   <div class="field"><label for="m-year">Année</label><input type="text" id="m-year" inputmode="numeric"></div>
+  </div>
+  <div class="stack" style="gap:8px">
+   <div class="small muted">Titres des pistes</div>
+   <div id="m-tracks" class="stack" style="gap:8px"></div>
+  </div>
+  <div class="actions">
+   <button id="m-cancel" class="hidden">Annuler</button>
+   <button id="refresh">Relancer MusicBrainz</button>
+   <button id="m-save" class="primary">Enregistrer</button>
+  </div>
+ </section>
+
+ <div class="row">
+  <div class="main-col">
+   <section class="card tracks"><h3>Pistes</h3><div id="tracks"></div></section>
+  </div>
+  <div class="side">
+   <section class="card stack">
+    <h3>Extraire le CD</h3>
+    <div class="small muted" id="fmt-hint">Format</div>
+    <div class="formats" id="formats" role="group" aria-label="Format d'extraction"></div>
+    <div class="small muted">Tailles FLAC, MP3 et Opus : estimations, elles varient selon la musique.</div>
+    <label class="check"><input type="checkbox" id="secure"> Mode sécurisé (vérifié, plus lent)</label>
+    <div class="small muted" id="dest"></div>
+    <div id="rip-box" class="stack hidden" style="gap:6px">
+     <div class="small" style="display:flex;justify-content:space-between"><span id="rip-msg"></span><span id="rip-pct"></span></div>
+     <div class="bar"><div id="rip-bar"></div></div>
+    </div>
+    <div id="rip-result" class="small muted"></div>
+    <div style="display:flex;gap:8px">
+     <button id="rip" class="primary" style="flex:1">Extraire</button>
+     <button id="rip-cancel" class="hidden">Annuler</button>
+    </div>
+   </section>
+
+   <section class="card stack">
+    <h3>Lecture automatique</h3>
+    <label class="check"><input type="checkbox" id="auto"> Lancer la lecture à l'insertion</label>
+    <label class="check"><input type="checkbox" id="auto-on"> Seulement si le lecteur est déjà allumé</label>
+    <div class="field">
+     <label for="player">Lecteur par défaut</label>
+     <select id="player"><option value="">Chargement…</option></select>
+    </div>
+    <div id="auto-hint" class="small muted"></div>
+   </section>
+
+   <section class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div><div style="font-weight:600">Disques mémorisés</div><div id="store" class="small muted"></div></div>
+    <button id="purge">Vider</button>
+   </section>
+  </div>
+ </div>
+</div>
+
+<details class="card small muted">
+ <summary style="color:var(--text)">Avancé : ajout dans Music Assistant, diagnostic</summary>
+ <ol>
+  <li>Dans Music Assistant : <b>Paramètres → Providers → Ajouter → Open Subsonic</b>.</li>
+  <li>URL de base : <code>http://127.0.0.1</code>, port : <code id="port">4040</code>, chemin : vide.</li>
+  <li>Utilisateur et mot de passe : <span id="auth"></span></li>
+  <li>Pour la mise à jour automatique et la lecture automatique : créez un jeton dans Music Assistant
+   (<b>Paramètres → Profil → Jetons d'accès longue durée</b>) et collez-le dans l'option <code>music_assistant_token</code>.</li>
+ </ol>
+ <pre id="diag">…</pre>
+</details>
+
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const show=(el,on)=>el.classList.toggle('hidden',!on);
+const api=async(path,body)=>{
+ const r=await fetch(path,body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ let d={};try{d=await r.json();}catch(e){}
+ if(!r.ok)throw new Error(d.message||d.error||('HTTP '+r.status));
+ return d;
+};
+const mb=b=>b>=1e9?(b/1e9).toFixed(1).replace('.',',')+' Go':(b<1e7?(b/1e6).toFixed(1).replace('.',','):Math.round(b/1e6))+' Mo';
+const dur=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),r=String(s%60).padStart(2,'0');return h?h+':'+String(m).padStart(2,'0')+':'+r:m+':'+r;};
+function notice(text){const n=$('notice');n.textContent=text||'';show(n,!!text);}
+
+// What each rip format is, and its bitrate for the size estimate.
+const MP3_KBPS={V0:245,V2:190,V4:165,'320k':320,'256k':256,'192k':192};
+function formatSpecs(settings){
+ const mp3=settings.mp3_quality||'V0',opus=+settings.opus_bitrate||160,lvl=+settings.flac_level;
+ return [
+  {id:'flac',label:'FLAC',lossless:true,quality:'16 bits / 44,1 kHz, identique au CD, compressé (niveau '+(isNaN(lvl)?5:lvl)+')',ratio:0.58},
+  {id:'mp3',label:'MP3',lossless:false,quality:(mp3.startsWith('V')?mp3+', ≈ '+MP3_KBPS[mp3]+' kbit/s':mp3.replace('k',' kbit/s')+' constant')+', lisible partout',kbps:MP3_KBPS[mp3]||245},
+  {id:'opus',label:'Opus',lossless:false,quality:opus+' kbit/s, '+(opus>=128?'transparent pour la plupart des oreilles':'bon rapport qualité/taille'),kbps:opus},
+  {id:'wav',label:'WAV',lossless:true,quality:'16 bits / 44,1 kHz, non compressé, peu de tags',ratio:1,exact:true},
+ ];
+}
+
+let state={discId:null,identity:null,tracks:[],seconds:0,pcmBytes:0,format:null,status:null,editing:false,players:null};
+
+function renderFormats(){
+ const s=state.status&&state.status.rip&&state.status.rip.settings||{};
+ if(!state.format)state.format=s.format||'flac';
+ const box=$('formats');box.textContent='';
+ $('fmt-hint').textContent=state.seconds?'Format (taille pour ce disque, '+dur(state.seconds)+')':'Format';
+ for(const f of formatSpecs(s)){
+  const b=document.createElement('button');b.className='fmt';b.type='button';
+  b.setAttribute('aria-pressed',String(f.id===state.format));
+  const q=document.createElement('span');q.className='q';
+  const t=document.createElement('span');const name=document.createElement('b');name.textContent=f.label;t.append(name);
+  const tag=document.createElement('span');tag.className='tag '+(f.lossless?'lossless':'lossy');tag.textContent=f.lossless?'sans perte':'avec perte';t.append(tag);
+  const qq=document.createElement('span');qq.className='small muted';qq.textContent=f.quality;q.append(t,qq);
+  const sz=document.createElement('span');sz.className='sz';
+  if(state.pcmBytes){const bytes=f.kbps?state.seconds*f.kbps*125:state.pcmBytes*f.ratio;sz.textContent=(f.exact?'':'≈ ')+mb(bytes);}
+  b.append(q,sz);
+  b.onclick=()=>{state.format=f.id;renderFormats();};
+  box.append(b);
+ }
+ $('rip').textContent='Extraire en '+state.format.toUpperCase();
+}
+
+function selectedRelease(){
+ const id=state.identity;if(!id)return null;
+ const rs=id.releases||[];return rs.find(r=>r.id===id.selected)||rs[0]||null;
+}
+
+function releaseLabel(r){
+ if(r.source==='manual')return 'Titres saisis à la main';
+ if(r.source==='cdtext')return 'CD-Text du disque';
+ const parts=[(r.date||'').slice(0,4),r.country,r.label,r.catalog_number,r.format,r.disc_count>1?'CD '+r.disc_number+'/'+r.disc_count:null].filter(Boolean);
+ return (r.title||'?')+' · '+(parts.join(' · ')||'édition sans détail')+(r.exact_match===false?' (correspondance approximative)':'');
+}
+
+function renderDisc(){
+ const r=selectedRelease()||{};
+ const id=state.identity;
+ $('artist').textContent=r.artist||'Artiste inconnu';
+ $('album').textContent=r.title||'CD audio';
+ const n=state.tracks.length;
+ $('meta').textContent=[(r.date||'').slice(0,4),n+' piste'+(n>1?'s':''),state.seconds?dur(state.seconds):null,r.label,r.disc_count>1?'CD '+r.disc_number+' sur '+r.disc_count:null].filter(Boolean).join(' · ');
+ const rs=(id&&id.releases)||[];
+ const sel=$('edition');sel.textContent='';
+ for(const x of rs){const o=document.createElement('option');o.value=x.id;o.textContent=releaseLabel(x);o.selected=x.id===r.id;sel.append(o);}
+ const mbCount=rs.filter(x=>x.source!=='manual'&&x.source!=='cdtext').length;
+ $('edition-label').textContent=mbCount?'Édition MusicBrainz ('+mbCount+' trouvée'+(mbCount>1?'s':'')+')':'Source des titres';
+ show($('edition-box'),rs.length>1);
+ // Cover, reloaded when the edition changes.
+ const img=$('cover'),src='./api/cover?d='+encodeURIComponent(state.discId)+'&r='+encodeURIComponent(r.id||'');
+ if(img.dataset.src!==src){img.dataset.src=src;show(img,false);show($('nocover'),true);
+  img.onload=()=>{show(img,true);show($('nocover'),false);};img.onerror=()=>{};img.src=src;}
+ renderTracks();
+ const unknown=id&&!id.identified;
+ if(unknown||state.editing)fillManual(unknown);
+ show($('manual'),unknown||state.editing);
+ show($('edit-titles'),!unknown&&!state.editing);
+}
+
+function renderTracks(){
+ const r=selectedRelease()||{};
+ const ra=state.status&&state.status.read_ahead;
+ const cached=new Set((ra&&ra.disc_id===state.discId&&ra.tracks_cached)||[]);
+ const reading=ra&&ra.reading_track;
+ const box=$('tracks');box.textContent='';
+ for(const t of state.tracks){
+  const info=(r.tracks||[]).find(x=>String(x.position)===String(t.number))||{};
+  const row=document.createElement('div');row.className='track';
+  const n=document.createElement('span');n.className='n';n.textContent=t.number;
+  const title=document.createElement('span');title.className='t';title.textContent=info.title||('Piste '+t.number);
+  if(info.artist&&info.artist!==r.artist){const a=document.createElement('div');a.className='a';a.textContent=info.artist;title.append(a);}
+  const d=document.createElement('span');d.className='d';d.textContent=dur(t.duration_s);
+  const s=document.createElement('span');s.className='s';
+  if(reading===t.number){s.textContent='lecture…';s.classList.add('now');}else if(cached.has(t.number))s.textContent='en cache';
+  row.append(n,title,d,s);box.append(row);
+ }
+}
+
+function fillManual(unknown){
+ const box=$('m-tracks');
+ if(box.dataset.disc===state.discId&&box.dataset.mode===String(unknown))return; // Keep what is being typed.
+ box.dataset.disc=state.discId;box.dataset.mode=String(unknown);
+ const r=selectedRelease()||{};
+ $('manual-title').textContent=unknown?'MusicBrainz ne connaît pas ce disque':'Corriger les titres';
+ $('manual-hint').textContent=unknown
+  ?(r.source==='cdtext'?'Les infos CD-Text lues sur le disque ont prérempli le formulaire. ':'')+'Complétez puis enregistrez : ces titres serviront à Music Assistant et à l’extraction, et le disque sera reconnu la prochaine fois.'
+  :'Vos titres remplacent ceux de MusicBrainz pour ce disque. Vous pourrez revenir à une édition MusicBrainz avec le menu des éditions.';
+ show($('m-cancel'),!unknown);
+ $('m-artist').value=r.artist||'';$('m-album').value=r.title||'';$('m-year').value=(r.date||'').slice(0,4);
+ box.textContent='';
+ for(const t of state.tracks){
+  const info=(r.tracks||[]).find(x=>String(x.position)===String(t.number))||{};
+  const row=document.createElement('div');row.className='mtrack';
+  const n=document.createElement('span');n.textContent=t.number;
+  const i=document.createElement('input');i.type='text';i.value=info.title||'';i.placeholder='Piste '+t.number;i.setAttribute('aria-label','Titre de la piste '+t.number);
+  const d=document.createElement('em');d.textContent=dur(t.duration_s);
+  row.append(n,i,d);box.append(row);
+ }
+}
+
+async function loadDisc(){
+ try{
+  const t=await api('./api/tracks');
+  state.tracks=t.tracks;
+  state.seconds=t.tracks.reduce((a,x)=>a+x.duration_s,0);
+  state.pcmBytes=t.tracks.reduce((a,x)=>a+x.sectors*2352,0);
+ }catch(e){state.tracks=[];}
+ renderDisc();renderFormats();
+ try{state.identity=await api('./api/identify');}catch(e){notice('Identification : '+e.message);}
+ renderDisc();if(state.status)renderStatus(state.status);
+}
+
+function renderStatus(d){
+ state.status=d;
+ const rip=d.rip||{},ripping=rip.state==='running';
+ const pill=$('pill');
+ if(!d.exists){pill.className='pill warn';pill.textContent='Lecteur introuvable';}
+ else if(ripping){pill.className='pill warn';pill.textContent='● Extraction en cours';}
+ else if(d.disc_present){
+  const unknown=state.identity&&!state.identity.identified;
+  pill.className='pill '+(unknown?'warn':'ok');
+  pill.textContent=d.streaming?'● Lecture en cours':(unknown?'● Disque non reconnu':'● Disque prêt');
+ }else{pill.className='pill';pill.textContent='Aucun disque';}
+ show($('empty'),!d.disc_present);show($('disc'),!!d.disc_present);
+ $('eject').disabled=ripping;
+ $('eject').title=ripping?'Annulez l’extraction avant d’éjecter':'';
+ // Read-ahead
+ const ra=d.read_ahead;
+ if(ra&&ra.total_bytes&&ra.disc_id===d.disc_id){
+  const p=Math.floor(100*ra.cached_bytes/ra.total_bytes);
+  $('ra-pct').textContent=ra.complete?'terminée':p+' %';$('ra-bar').style.width=p+'%';show($('ra'),true);
+ }else show($('ra'),false);
+ // Music Assistant
+ const sync=d.music_assistant_sync||{};
+ $('b-ma').textContent=sync.token_set?(sync.ok===false?'Music Assistant : '+sync.message:'Visible dans Music Assistant'):'Music Assistant : mise à jour manuelle';
+ $('b-ma').className='pill '+(sync.ok===false?'warn':'info');show($('b-ma'),true);
+ const st=d.settings||{},auto=d.autoplay||{};
+ const pname=(state.players||[]).find(p=>p.id===st.autoplay_player);
+ $('b-auto').textContent=auto.message||(st.autoplay&&pname?'Lecture auto : '+pname.name:'');
+ $('b-auto').className='pill'+(auto.ok===false?' warn':'');
+ show($('b-auto'),!!$('b-auto').textContent);
+ // Rip
+ const s=rip.settings||{};
+ if(!state.ripInit&&s.format){state.ripInit=true;state.format=s.format;$('secure').checked=s.mode==='secure';renderFormats();}
+ const r=selectedRelease()||{};
+ const year=(r.date||'').slice(0,4);
+ $('dest').textContent='Vers '+(s.folder||'/media/music')+'/'+(r.artist||'Artiste inconnu')+'/'+(r.title||'…')+(year?' ('+year+')':'')+(r.disc_count>1?'/CD '+r.disc_number:'');
+ show($('rip-box'),ripping);show($('rip-cancel'),ripping);
+ $('rip').disabled=!d.disc_present||ripping;
+ if(ripping){$('rip-msg').textContent=rip.message+' · '+(rip.format||'').toUpperCase()+(rip.mode==='secure'?' sécurisé':' rapide');$('rip-pct').textContent=rip.percent+' %';$('rip-bar').style.width=rip.percent+'%';}
+ $('rip-result').textContent=!ripping&&rip.state&&rip.state!=='idle'?rip.message:'';
+ // Settings (only refreshed when not being edited)
+ if(document.activeElement!==$('auto'))$('auto').checked=!!st.autoplay;
+ if(document.activeElement!==$('auto-on'))$('auto-on').checked=st.autoplay_only_if_on!==false;
+ if(state.players&&document.activeElement!==$('player'))$('player').value=st.autoplay_player||'';
+ $('auto-hint').textContent=sync.token_set?'':'Nécessite le jeton Music Assistant (option music_assistant_token).';
+ const store=d.disc_store||{discs:0,bytes:0};
+ $('store').textContent=store.discs+' disque'+(store.discs>1?'s':'')+' · '+mb(store.bytes);
+ $('port').textContent=d.subsonic_port;
+ $('auth').textContent=d.subsonic_password_set?'ceux des options de l’add-on.':'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
+ $('diag').textContent=JSON.stringify({status:d,identity:state.identity},null,2);
+ if(d.disc_present&&d.disc_id&&d.disc_id!==state.discId){
+  state.discId=d.disc_id;state.identity=null;state.editing=false;$('m-tracks').dataset.disc='';loadDisc();
+ }else if(!d.disc_present&&state.discId){state.discId=null;state.identity=null;}
+ else if(d.disc_present)renderTracks();
+}
+
+async function poll(){try{renderStatus(await api('./api/status'));}catch(e){$('pill').className='pill warn';$('pill').textContent='Add-on injoignable';}}
+
+async function loadPlayers(){
+ const sel=$('player');
+ try{
+  const d=await api('./api/players');state.players=d.players;
+  sel.textContent='';
+  const none=document.createElement('option');none.value='';none.textContent=d.players.length?'Choisir un lecteur':'Aucun lecteur disponible';sel.append(none);
+  for(const p of d.players){const o=document.createElement('option');o.value=p.id;o.textContent=p.name+(p.available?'':' (indisponible)');sel.append(o);}
+  const st=state.status&&state.status.settings;if(st)sel.value=st.autoplay_player||'';
+  if(d.error)$('auto-hint').textContent=d.error;
+  if(state.status)renderStatus(state.status);
+ }catch(e){sel.textContent='';const o=document.createElement('option');o.textContent='Music Assistant injoignable';sel.append(o);}
+}
+
+async function act(fn,doneText){
+ try{const d=await fn();if(doneText)notice(doneText);return d;}catch(e){notice(e.message);}
+}
+const saveSettings=()=>act(()=>api('./api/settings',{autoplay:$('auto').checked,autoplay_only_if_on:$('auto-on').checked,autoplay_player:$('player').value}));
+$('auto').onchange=saveSettings;$('auto-on').onchange=saveSettings;$('player').onchange=saveSettings;
+$('eject').onclick=async()=>{$('eject').disabled=true;await act(()=>api('./api/eject',{}),'Disque éjecté.');poll();};
+$('resync').onclick=()=>act(async()=>{const d=await api('./api/sync',{});notice('Music Assistant : '+d.message);});
+$('edition').onchange=async e=>{const d=await act(()=>api('./api/release',{id:e.target.value}),'Édition changée : Music Assistant va se mettre à jour.');if(d){state.identity=d;renderDisc();renderStatus(state.status);}};
+$('edit-titles').onclick=()=>{state.editing=true;$('m-tracks').dataset.disc='';renderDisc();};
+$('m-cancel').onclick=()=>{state.editing=false;renderDisc();};
+$('m-save').onclick=async()=>{
+ const body={artist:$('m-artist').value,album:$('m-album').value,year:$('m-year').value,tracks:[...$('m-tracks').querySelectorAll('input')].map(i=>i.value)};
+ const d=await act(()=>api('./api/manual',body),'Titres enregistrés.');
+ if(d){state.identity=d;state.editing=false;$('m-tracks').dataset.disc='';renderDisc();renderStatus(state.status);}
+};
+$('refresh').onclick=async()=>{notice('Interrogation de MusicBrainz…');const d=await act(()=>api('./api/identify/refresh',{}));if(d){state.identity=d;notice(d.message);$('m-tracks').dataset.disc='';renderDisc();}};
+$('rip').onclick=()=>act(async()=>{const d=await api('./api/rip',{format:state.format,mode:$('secure').checked?'secure':'fast'});notice(d.message);poll();});
+$('rip-cancel').onclick=()=>act(()=>api('./api/rip/cancel',{}));
+$('purge').onclick=()=>act(async()=>{const d=await api('./api/store/purge',{});$('store').textContent=d.discs+' disque(s) · '+mb(d.bytes);},'Disques mémorisés effacés.');
+renderFormats();poll();loadPlayers();setInterval(poll,4000);
+</script>
+</body>
+</html>

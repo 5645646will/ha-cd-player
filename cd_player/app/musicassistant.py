@@ -73,3 +73,41 @@ class MusicAssistant:
             raise RuntimeError("Aucun provider Open Subsonic trouvé dans Music Assistant.")
         self.command("music/sync", providers=instances)
         return instances
+
+    def players(self):
+        """[{id, name, available, powered, state}] of Music Assistant's players."""
+        result = []
+        for player in self.command("players/all") or []:
+            if not isinstance(player, dict) or not player.get("player_id"):
+                continue
+            if player.get("enabled") is False:
+                continue
+            result.append({
+                "id": player["player_id"],
+                "name": player.get("name") or player.get("display_name") or player["player_id"],
+                "available": bool(player.get("available", True)),
+                "powered": player.get("powered"),
+                "state": player.get("playback_state") or player.get("state"),
+            })
+        result.sort(key=lambda p: p["name"].lower())
+        return result
+
+    def play_album(self, player_id, album_item_id):
+        """Play the CD album (Subsonic id `album_item_id`) on a player.
+
+        The provider URI works before the library sync has copied the album.
+        """
+        instances = self.subsonic_instances()
+        if not instances:
+            raise RuntimeError("Aucun provider Open Subsonic trouvé dans Music Assistant.")
+        uri = f"{instances[0]}://album/{album_item_id}"
+        self.command("player_queues/play_media", queue_id=player_id, media=uri, option="replace")
+        return uri
+
+
+def player_is_on(player):
+    """True when the player can be reached and is not switched off.
+
+    Players without power control report `powered` as None: count them as on.
+    """
+    return bool(player.get("available")) and player.get("powered") is not False

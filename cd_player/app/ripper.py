@@ -4,7 +4,7 @@ Each track is read as raw PCM (cdparanoia, or the read-ahead cache in fast
 mode) and piped into an encoder: flac, lame (MP3), opusenc (Opus), or written
 as WAV. Files are tagged from MusicBrainz and get the front cover.
 
-Layout: <folder>/<album artist>/<album> (<year>)/<NN> - <title>.<ext>
+Layout: <folder>/<album artist>/<album> (<year>)/[CD <n>/]<NN> - <title>.<ext>
 """
 
 import os
@@ -64,6 +64,8 @@ def encoder_command(settings, tags, cover_path, out_path):
                 cmd += [flag, str(tags[key])]
         if tags.get("albumartist"):
             cmd += ["--tv", f"TPE2={tags['albumartist']}"]
+        if tags.get("discnumber"):
+            cmd += ["--tv", f"TPOS={tags['discnumber']}"]
         if cover_path:
             cmd += ["--ti", cover_path]
         return cmd + ["-", out_path]
@@ -113,6 +115,8 @@ class Ripper:
             folder = os.path.join(
                 base, artist, safe_name(f"{title} ({year})" if year.isdigit() else title, "Album")
             )
+            if (album.get("disc_count") or 1) > 1 and album.get("disc_number"):
+                folder = os.path.join(folder, f"CD {album['disc_number']}")
             self._cancel.clear()
             self.status = {
                 "state": "running", "mode": settings.get("mode", "secure"),
@@ -166,6 +170,9 @@ class Ripper:
                     "tracktotal": None if ext == "mp3" else str(len(tracks)),
                     "musicbrainz_albumid": album.get("release_id"),
                 }
+                if (album.get("disc_count") or 1) > 1 and album.get("disc_number"):
+                    tags["discnumber"] = str(album["disc_number"])
+                    tags["disctotal"] = None if ext == "mp3" else str(album["disc_count"])
                 size = track["sectors"] * cdaudio.SECTOR_BYTES
 
                 def progress(n, base=done_bytes):
