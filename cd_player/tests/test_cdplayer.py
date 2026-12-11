@@ -52,7 +52,7 @@ IDENTITY = {"identified": True, "releases": [{
 }]}
 
 
-FAKE_TOC = {"disc_id": DISC, "track_count": 2, "first_track": 1,
+FAKE_TOC = {"disc_id": DISC, "track_count": 2, "first_track": 1, "last_track": 2,
             "offsets": [150, 300], "leadout": 525, "toc": "1 2 525 150 300"}
 
 
@@ -402,7 +402,7 @@ class DiscStoreTests(unittest.TestCase):
 
     def test_identify_uses_saved_result(self):
         discstore.purge()
-        discstore.save_identity(DISC, IDENTITY)
+        discstore.save_identity(DISC, dict(IDENTITY, selected="rel-1"))
         main._identify_cache.clear()
         called = []
         saved = main.musicbrainz_get
@@ -415,6 +415,70 @@ class DiscStoreTests(unittest.TestCase):
             discstore.purge()
         self.assertEqual(result["releases"][0]["title"], "Album Test")
         self.assertEqual(called, [])
+
+    def test_identity_saved_before_0_7_is_asked_again(self):
+        discstore.purge()
+        discstore.save_identity(DISC, IDENTITY)  # No "selected": old format.
+        main._identify_cache.clear()
+        called = []
+        saved = main.musicbrainz_get
+        main.musicbrainz_get = lambda url: called.append(url)  # 404 -> None
+        try:
+            result = REAL_IDENTIFY()
+        finally:
+            main.musicbrainz_get = saved
+            install_fake_disc()
+            discstore.purge()
+        self.assertEqual(len(called), 1)
+        self.assertEqual(result["releases"][0]["title"], "Album Test")  # Kept.
+
+
+class EditionChoiceTests(unittest.TestCase):
+    def setUp(self):
+        discstore.purge()
+        main._identify_cache.clear()
+        two = {"identified": True, "selected": "rel-1", "releases": [
+            IDENTITY["releases"][0],
+            {"id": "rel-2", "title": "Réédition", "artist": "Artiste",
+             "tracks": [{"position": 1, "title": "Un"}, {"position": 2, "title": "Deux"}]},
+        ]}
+        main.identify_with_musicbrainz = lambda: dict(two)
+        self.saved_sync = main.sync_music_assistant
+        main.sync_music_assistant = lambda reason: None
+        main.forget_disc()
+
+    def tearDown(self):
+        main.sync_music_assistant = self.saved_sync
+        install_fake_disc()
+        discstore.purge()
+
+    def test_choice_is_used_and_saved(self):
+        main.select_release("rel-2")
+        disc = main.current_disc()
+        self.assertEqual(main.track_metadata(disc, 2)["title"], "Deux")
+        self.assertEqual(discstore.load_identity(DISC)["selected"], "rel-2")
+        with self.assertRaises(RuntimeError):
+            main.select_release("nope")
+
+    def test_manual_entry_wins_and_survives_refresh(self):
+        main.save_manual_entry({"artist": "Moi", "album": "Maison", "tracks": ["A", "B"]})
+        disc = main.current_disc()
+        self.assertEqual(main.album_metadata(disc)["album"], "Maison")
+        self.assertIsNone(main.album_metadata(disc)["release_id"])
+        identity = main.refresh_identity()
+        self.assertEqual(identity["selected"], "manual")
+        self.assertEqual([r["id"] for r in identity["releases"]], ["manual", "rel-1", "rel-2"])
+
+
+class EjectTests(unittest.TestCase):
+    def test_refused_while_ripping(self):
+        saved = ripper.Ripper.running
+        ripper.Ripper.running = property(lambda self: True)
+        try:
+            with self.assertRaises(RuntimeError):
+                main.eject_disc()
+        finally:
+            ripper.Ripper.running = saved
 
 
 @unittest.skipUnless(libopensonic, "py-opensonic not installed")

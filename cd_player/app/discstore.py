@@ -88,3 +88,44 @@ def usage():
 def purge():
     with _lock:
         shutil.rmtree(ROOT, ignore_errors=True)
+
+
+def delete_cover(disc_id):
+    """Forget the saved cover, e.g. when another edition is chosen."""
+    with _lock:
+        for name in ("cover.jpg", "cover.png"):
+            try:
+                os.remove(_path(disc_id, name))
+            except OSError:
+                pass
+
+
+def delete_identity(disc_id):
+    with _lock:
+        try:
+            os.remove(_path(disc_id, "musicbrainz.json"))
+        except OSError:
+            pass
+
+
+SETTINGS_FILE = os.environ.get("SETTINGS_FILE", "/data/settings.json")
+
+
+def load_settings():
+    """Settings changed on the add-on page (not in the add-on options)."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    with _lock:
+        directory = os.path.dirname(SETTINGS_FILE)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(SETTINGS_FILE + ".tmp", "w", encoding="utf-8") as handle:
+            json.dump(settings, handle, ensure_ascii=False)
+        os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)

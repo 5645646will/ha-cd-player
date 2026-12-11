@@ -4,7 +4,7 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.6.0 makes the inserted CD a source in Music Assistant:
+Version 0.7.0 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that
@@ -20,6 +20,22 @@ Version 0.6.0 makes the inserted CD a source in Music Assistant:
 
 - Rips the disc to FLAC, MP3, Opus or WAV under `/media`, tagged from
   MusicBrainz with the cover (see below).
+- Finds the right disc of a double album or box set (by disc ID), and lets you
+  pick another MusicBrainz edition on the page. The choice is remembered.
+- Unknown disc: the titles stored on the disc (CD-Text) are used when there
+  are any, and the page has a form to type or correct the titles.
+- **Éjecter** button on the page (refused while a rip is running).
+- Automatic playback when a disc goes in (see below).
+
+## Automatic playback
+
+On the add-on page, under **Lecture automatique**, tick *Lancer la lecture à
+l'insertion* and pick the default player (the list comes from Music
+Assistant, so the `music_assistant_token` option is needed). With *Seulement
+si le lecteur est déjà allumé*, nothing starts when that player is off or
+unreachable; the CD just stays available in Music Assistant. Players that
+have no power control count as on. No automatic playback during a rip.
+These settings are kept in `/data/settings.json`.
 
 ## Installation
 
@@ -51,7 +67,8 @@ Music Assistant** on the add-on page, or sync the provider in Music Assistant.
 ## Ripping
 
 On the add-on page, pick a format and a mode, then press **Extraire le CD**.
-Files go to `<rip_folder>/<artist>/<album> (<year>)/NN - <title>.<ext>`, with
+Files go to `<rip_folder>/<artist>/<album> (<year>)/NN - <title>.<ext>` (with a
+`CD <n>` sub-folder for a disc of a set), with
 `cover.jpg` in the album folder and the cover embedded in each file.
 
 - **Secure** (default): cdparanoia reads with full verification. Slower, but
@@ -84,4 +101,5 @@ The drive reads one place at a time: starting a new stream stops the previous on
 2. MusicBrainz metadata lookup.
 3. Direct CD audio playback as a Music Assistant source (0.4.0).
 4. Secure ripping to `/media/music` (0.6.0).
-5. Home Assistant controls and progress sensors.
+5. Edition choice, CD-Text and typed-in titles, eject, automatic playback, new page (0.7.0).
+6. Home Assistant entities: eject button, disc and rip sensors (0.8.0).
