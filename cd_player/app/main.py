@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cdaudio
 import discstore
+import ha_entities
 import musicassistant
 import readahead
 import ripper
@@ -28,7 +29,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -48,6 +49,7 @@ def load_options():
         "rip_flac_level": 5,
         "rip_mp3_quality": "V0",
         "rip_opus_bitrate": 160,
+        "ha_entities": True,
     }
     try:
         with open(OPTIONS_FILE, encoding="utf-8") as handle:
@@ -809,6 +811,11 @@ def rip_settings(overrides=None):
         "mp3_quality": OPTIONS.get("rip_mp3_quality", "V0"),
         "opus_bitrate": OPTIONS.get("rip_opus_bitrate", 160),
     }
+    # Format and mode chosen from Home Assistant win over the add-on options.
+    if SETTINGS.get("rip_format"):
+        settings["format"] = SETTINGS["rip_format"]
+    if SETTINGS.get("rip_secure") is not None:
+        settings["mode"] = "secure" if SETTINGS["rip_secure"] else "fast"
     for key, value in (overrides or {}).items():
         if key in settings and value not in (None, ""):
             settings[key] = value
@@ -872,7 +879,8 @@ def eject_disc():
     return {"ok": True, "message": "Disque éjecté."}
 
 
-SETTINGS = {"autoplay": False, "autoplay_player": "", "autoplay_only_if_on": True}
+SETTINGS = {"autoplay": False, "autoplay_player": "", "autoplay_only_if_on": True,
+            "rip_format": None, "rip_secure": None}
 SETTINGS.update({k: v for k, v in discstore.load_settings().items() if k in SETTINGS})
 
 
@@ -883,6 +891,10 @@ def update_settings(changes):
         SETTINGS["autoplay_only_if_on"] = bool(changes["autoplay_only_if_on"])
     if "autoplay_player" in changes:
         SETTINGS["autoplay_player"] = str(changes["autoplay_player"] or "")[:200]
+    if changes.get("rip_format") in ripper.FORMATS:
+        SETTINGS["rip_format"] = changes["rip_format"]
+    if "rip_secure" in changes:
+        SETTINGS["rip_secure"] = bool(changes["rip_secure"])
     discstore.save_settings(SETTINGS)
     return SETTINGS
 
@@ -982,6 +994,127 @@ def library_watcher():
         sync_music_assistant("CD inséré" if disc_id else "CD retiré")
         if disc_id:
             autoplay(disc_id)
+
+
+HA_BRIDGE = None
+_active_streams = [0]
+_streams_lock = threading.Lock()
+
+
+def _streams_changed(delta):
+    with _streams_lock:
+        _active_streams[0] = max(0, _active_streams[0] + delta)
+
+
+def ha_state():
+    """What the Home Assistant entities show (read from memory, no lookups)."""
+    status = device_status()
+    present = bool(status["disc_present"])
+    if present and status["disc_id"] and _state["disc_id"] != status["disc_id"]:
+        try:
+            disc_with_identity()  # Disc already in the drive when the add-on started.
+        except RuntimeError:
+            pass
+    with _state_lock:
+        disc = dict(_state)
+    if not present or disc["disc_id"] != status["disc_id"]:
+        disc = {"identity": None, "toc": None, "tracks": None, "disc_id": None}
+    release = release_of(disc) if disc["disc_id"] else None
+    release = release or {}
+    rip = RIPPER.status
+    ripping = rip.get("state") == "running"
+    playing = _active_streams[0] > 0
+    identity = disc.get("identity")
+    if not status["exists"]:
+        label = "Lecteur introuvable"
+    elif ripping:
+        label = "Extraction"
+    elif not present:
+        label = "Aucun disque"
+    elif playing:
+        label = "Lecture"
+    elif identity is not None and not identity.get("identified") and not release:
+        label = "Non reconnu"
+    else:
+        label = "Prêt"
+    ra = status.get("read_ahead") or {}
+    tracks = disc.get("tracks") or []
+    titles = [track_metadata(disc, t["number"])["title"] for t in tracks]
+    settings = rip_settings()
+    return {
+        "disc_label": label,
+        "disc_present": present,
+        "playing": playing,
+        "artist": release.get("artist"),
+        "album": release.get("title") or ("CD audio" if present else None),
+        "track_count": len(tracks),
+        "rip_percent": rip.get("percent", 0) if ripping or rip.get("state") == "done" else 0,
+        "rip_message": rip.get("message"),
+        "read_ahead_percent": (int(100 * ra["cached_bytes"] / ra["total_bytes"])
+                               if ra.get("total_bytes") else 0),
+        "autoplay": SETTINGS.get("autoplay"),
+        "autoplay_only_if_on": SETTINGS.get("autoplay_only_if_on"),
+        "autoplay_player": SETTINGS.get("autoplay_player"),
+        "rip_format": settings["format"],
+        "rip_secure": settings["mode"] == "secure",
+        "cover_key": (f"{disc['disc_id']}:{(identity or {}).get('selected')}"
+                      if disc["disc_id"] else None),
+        "attributes": {
+            "disc_id": disc["disc_id"],
+            "artist": release.get("artist"),
+            "album": release.get("title"),
+            "year": (release.get("date") or "")[:4] or None,
+            "label": release.get("label"),
+            "disc_number": release.get("disc_number"),
+            "disc_count": release.get("disc_count"),
+            "source": release.get("source"),
+            "duration_s": round(sum(t["duration_s"] for t in tracks)),
+            "tracks": titles,
+        },
+    }
+
+
+def ha_cover():
+    try:
+        return cover_art(current_disc())
+    except RuntimeError:
+        return None
+
+
+def ha_action(action, value):
+    """A button, switch or select changed in Home Assistant."""
+    if action == "eject":
+        eject_disc()
+    elif action == "rip":
+        start_rip()
+    elif action == "rip_cancel":
+        RIPPER.cancel()
+    elif action == "ma_sync":
+        sync_music_assistant("demande depuis Home Assistant")
+    elif action in ("autoplay", "autoplay_only_if_on", "autoplay_player",
+                    "rip_format", "rip_secure"):
+        update_settings({action: value})
+
+
+def ha_players():
+    return music_assistant_client().players()
+
+
+def start_ha_entities():
+    if not OPTIONS.get("ha_entities", True):
+        return None
+    broker = ha_entities.supervisor_mqtt()
+    if broker is None:
+        print("[CD Player] No MQTT broker: Home Assistant entities disabled "
+              "(install the Mosquitto broker add-on).", flush=True)
+        return None
+    bridge = ha_entities.HaBridge(VERSION, ha_state, ha_action, ha_players, ha_cover)
+    try:
+        bridge.start(broker)
+    except Exception as exc:  # noqa: BLE001 - the add-on works without it
+        print(f"[CD Player] MQTT unavailable: {exc}", flush=True)
+        return None
+    return bridge
 
 
 def send_json(handler, payload, status=200):
@@ -1136,6 +1269,7 @@ class SubsonicHandler(BaseHTTPRequestHandler):
             return
 
         remaining = end - start + 1
+        _streams_changed(+1)
         try:
             if start < len(header):
                 part = header[start:start + remaining]
@@ -1164,6 +1298,8 @@ class SubsonicHandler(BaseHTTPRequestHandler):
             print(f"[CD Player] Stream stopped: {exc}", flush=True)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The player closed the connection (seek, stop, next track).
+        finally:
+            _streams_changed(-1)
         self.close_connection = True
 
     def log_message(self, fmt, *args):
@@ -1241,6 +1377,10 @@ class Handler(BaseHTTPRequestHandler):
             status["settings"] = SETTINGS
             status["autoplay"] = _autoplay_status
             status["version"] = VERSION
+            status["ha_entities"] = (
+                {"enabled": True, "connected": HA_BRIDGE.connected, "error": HA_BRIDGE.error}
+                if HA_BRIDGE else {"enabled": False}
+            )
             send_json(self, status)
             return
 
@@ -1324,4 +1464,5 @@ if __name__ == "__main__":
         target=serve, args=(SUBSONIC_PORT, SubsonicHandler), daemon=True
     ).start()
     threading.Thread(target=library_watcher, daemon=True).start()
+    HA_BRIDGE = start_ha_entities()
     serve(PORT, Handler)

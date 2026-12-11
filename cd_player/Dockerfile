@@ -20,7 +20,8 @@ RUN apt-get update \
        lame \
        opus-tools \
        eject \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir paho-mqtt==2.1.0
 
 WORKDIR /app
 COPY app/ /app/

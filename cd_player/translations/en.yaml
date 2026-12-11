@@ -37,3 +37,8 @@ configuration:
     description: 64 to 256. 160 is transparent for most listeners.
 network:
   4040/tcp: Open Subsonic server for Music Assistant (local network)
+  ha_entities:
+    name: Home Assistant entities
+    description: >-
+      Creates the "Lecteur CD" device in Home Assistant (sensors, eject
+      button, ripping, settings) over MQTT. Needs the Mosquitto broker add-on.
