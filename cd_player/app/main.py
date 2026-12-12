@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -99,6 +99,7 @@ def device_status():
         "disc_id": None,
         "track_count": None,
         "disc_error": None,
+        "reading": False,
     }
     if result["exists"]:
         try:
@@ -117,6 +118,10 @@ def device_status():
             except NoDiscError:
                 # An empty drive is a normal state; the UI polls for insertion.
                 forget_disc()
+            except DiscReading as exc:
+                result["disc_present"] = True
+                result["reading"] = True
+                result["disc_error"] = str(exc)
             except RuntimeError as exc:
                 # A disc is in the drive but its TOC could not be read right
                 # now (spin-up, busy drive). Do not report it as removed.
@@ -167,34 +172,86 @@ def read_drive_status():
         os.close(fd)
 
 
+class DiscReading(RuntimeError):
+    """A new disc is in the drive and is being read in the background."""
+
+
+TOC_WAIT_SECONDS = 3  # an audio TOC usually comes back within this
+_toc_job = {"thread": None, "result": None, "generation": 0, "for": None}
+
+
+def _drop_disc():
+    """The disc in the drive changed: forget the old one at once (page, HA)."""
+    global _disc_cache
+    if _disc_cache is not None or _state["disc_id"] is not None:
+        _disc_cache = None
+        forget_disc()
+
+
+def _read_toc_job(generation):
+    try:
+        result = read_disc_toc()
+    except Exception as exc:  # noqa: BLE001 - handed to get_disc()
+        result = exc
+    _toc_job["result"] = (generation, result)
+
+
 def get_disc():
     """Return the current disc's TOC, reading the drive only when needed.
 
     The UI polls every few seconds; reading the TOC each time keeps the drive
     busy and makes concurrent reads time out. The TOC is cached while the
     drive reports the same disc, and drive access is serialized.
+
+    A new disc is read in a background thread (a data disc can take a minute):
+    meanwhile DiscReading is raised, so callers show "reading" right away.
     """
     global _disc_cache, _last_drive_status
     with _disc_lock:
         status, changed = read_drive_status()
         _last_drive_status = status
         if status in (CDS_NO_DISC, CDS_TRAY_OPEN):
-            _disc_cache = None
+            _toc_job["generation"] += 1  # A read in progress is for a gone disc.
+            _drop_disc()
             raise NoDiscError("Aucun disque dans le lecteur.")
+        if changed and status is not None:
+            # (Without ioctl support every call says "changed": the TOC is
+            # read again and current_disc() compares disc IDs instead.)
+            _toc_job["generation"] += 1
+            _drop_disc()
         if status == CDS_DRIVE_NOT_READY:
-            if _disc_cache is not None and not changed:
+            if _disc_cache is not None:
                 return _disc_cache
-            raise RuntimeError("Le lecteur n'est pas encore prêt.")
-        if _disc_cache is not None and not changed and status == CDS_DISC_OK:
+            raise DiscReading("Le lecteur n'est pas encore prêt.")
+        if _disc_cache is not None and status == CDS_DISC_OK:
             return _disc_cache
-        try:
-            _disc_cache = read_disc_toc()
-        except RuntimeError:
+
+        job = _toc_job
+        thread = job["thread"]
+        if thread is None or (not thread.is_alive() and job["result"] is None):
+            job["result"] = None
+            job["for"] = job["generation"]
+            thread = threading.Thread(target=_read_toc_job, args=(job["generation"],),
+                                      daemon=True)
+            job["thread"] = thread
+            thread.start()
+        thread.join(TOC_WAIT_SECONDS)
+        if thread.is_alive():
+            raise DiscReading("Lecture du disque en cours…")
+        generation, result = job["result"]
+        job["thread"] = None
+        job["result"] = None
+        if generation != job["generation"]:
+            raise DiscReading("Lecture du disque en cours…")  # Read again next time.
+        if isinstance(result, Exception):
             _disc_cache = None
             if status is None:
                 # No ioctl support: cannot tell an empty drive from an error.
                 raise NoDiscError("Aucun disque lisible.")
-            raise
+            if isinstance(result, RuntimeError):
+                raise result
+            raise RuntimeError(f"Lecture du disque impossible : {result}")
+        _disc_cache = result
         return _disc_cache
 
 
@@ -820,6 +877,9 @@ def disc_with_identity():
 
 def cover_art(disc):
     """Front cover bytes from the Cover Art Archive, cached per disc."""
+    if is_data(disc):  # The picture next to the first album's files.
+        albums = data_library(disc).all_albums()
+        return data_cover(disc, albums[0]["id"]) if albums else None
     if disc.get("cover"):
         return disc["cover"]
     cover = discstore.load_cover(disc["disc_id"])
@@ -1034,8 +1094,6 @@ def autoplay(disc_id):
     """Play the new disc on the default player, if the page asks for it."""
     if not SETTINGS.get("autoplay") or not SETTINGS.get("autoplay_player"):
         return
-    if disc_id.startswith("data-"):
-        return  # Data discs are not served to Music Assistant.
     if RIPPER.uses_drive:
         _autoplay_status.update(at=time.time(), ok=False,
                                 message="Lecture auto ignorée : extraction en cours.")
@@ -1052,7 +1110,11 @@ def autoplay(disc_id):
                 message=f"Lecture auto ignorée : {player['name']} est éteint.")
             print(f"[CD Player] Autoplay skipped: {player['name']} is off.", flush=True)
             return
-        client.play_album(player_id, f"al-{disc_id}")
+        if disc_id.startswith("data-"):
+            albums = [a["id"] for a in data_library(current_disc()).all_albums()]
+        else:
+            albums = [f"al-{disc_id}"]
+        client.play_album(player_id, albums)
         _autoplay_status.update(at=time.time(), ok=True,
                                 message=f"Lecture lancée sur {player['name']}.")
         print(f"[CD Player] Autoplay on {player['name']}.", flush=True)
@@ -1154,6 +1216,8 @@ def ha_state():
         label = "Extraction"
     elif not present:
         label = "Tiroir ouvert" if status.get("drive_status") == "tray_open" else "Aucun disque"
+    elif not status.get("disc_id"):
+        label = "Lecture du disque…"
     elif disc.get("toc") and is_data(disc):
         label = "CD de données"
     elif playing:
@@ -1239,6 +1303,40 @@ def disc_details(disc):
             for track in disc["tracks"]
         ],
     }
+
+
+_data_library = {"disc_id": None, "library": None, "covers": {}}
+
+
+def data_library(disc):
+    """Subsonic view of the data disc in the drive, built once per disc."""
+    if _data_library["disc_id"] != disc["disc_id"]:
+        _data_library.update(disc_id=disc["disc_id"], covers={},
+                             library=subsonic.DataLibrary(disc["toc"]))
+    return _data_library["library"]
+
+
+def data_cover(disc, item_id):
+    """(type, bytes) of the picture next to an album's files, cached."""
+    library = data_library(disc)
+    album_id = item_id
+    if item_id and item_id.startswith("dar-"):
+        album_id = next((a["id"] for a in library.all_albums() if a["artistId"] == item_id),
+                        None)
+    covers = _data_library["covers"]
+    if album_id in covers:
+        return covers[album_id]
+    image = library.cover_file(album_id)
+    cover = None
+    if image and image["size"] < 10 * 1024 * 1024:
+        try:
+            with datadisc.DiscFiles(DEVICE) as files, files.open(image["iso_path"]) as source:
+                data = source.read()
+            cover = ("image/png" if image["ext"] == ".png" else "image/jpeg", data)
+        except Exception as exc:  # noqa: BLE001 - no cover then
+            print(f"[CD Player] Cover file unreadable: {exc}", flush=True)
+    covers[album_id] = cover
+    return cover
 
 
 def ha_cover():
@@ -1360,10 +1458,11 @@ class SubsonicHandler(BaseHTTPRequestHandler):
         try:
             disc = disc_with_identity()
             if is_data(disc):
-                raise RuntimeError("Data disc: not served to Music Assistant yet.")
-            library = subsonic.Library(
-                disc, album_metadata(disc), lambda n: track_metadata(disc, n)
-            )
+                library = data_library(disc)
+            else:
+                library = subsonic.Library(
+                    disc, album_metadata(disc), lambda n: track_metadata(disc, n)
+                )
         except RuntimeError:
             pass  # No disc: empty library.
         payload, failure = subsonic.answer(method, params, library)
@@ -1380,7 +1479,9 @@ class SubsonicHandler(BaseHTTPRequestHandler):
         except RuntimeError:
             disc = None
         cover = None
-        if disc and item_id in (f"al-{disc['disc_id']}", f"ar-{disc['disc_id']}"):
+        if disc and is_data(disc):
+            cover = data_cover(disc, item_id)
+        elif disc and item_id in (f"al-{disc['disc_id']}", f"ar-{disc['disc_id']}"):
             cover = cover_art(disc)
         if not cover:
             self.send_error(404, "No cover art")
@@ -1393,7 +1494,64 @@ class SubsonicHandler(BaseHTTPRequestHandler):
         if not head:
             self.wfile.write(data)
 
+    def send_file(self, song_id, head):
+        """A music file of a data disc, as it is on the disc (with Range)."""
+        try:
+            disc = current_disc()
+        except RuntimeError as exc:
+            self.send_error(404, str(exc))
+            return
+        if not is_data(disc):
+            self.send_error(404, "Ce disque n'est plus dans le lecteur")
+            return
+        library = data_library(disc)
+        item = library.file_of(song_id)
+        if item is None:
+            self.send_error(404, "Fichier inconnu")
+            return
+        song = next(s for s in library.all_songs() if s["id"] == song_id)
+        total = item["size"]
+        try:
+            byte_range = cdaudio.parse_range(self.headers.get("Range"), total)
+        except ValueError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{total}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        start, end = byte_range or (0, total - 1)
+        self.send_response(206 if byte_range else 200)
+        self.send_header("Content-Type", song["contentType"])
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if byte_range:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.end_headers()
+        if head:
+            return
+        _streams_changed(+1)
+        try:
+            with datadisc.DiscFiles(DEVICE) as files, files.open(item["iso_path"]) as source:
+                source.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = source.read(min(remaining, 1 << 16))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001 - log and close the stream
+            print(f"[CD Player] File stream stopped: {exc}", flush=True)
+        finally:
+            _streams_changed(-1)
+        self.close_connection = True
+
     def send_stream(self, song_id, head):
+        if song_id and song_id.startswith("df-"):
+            self.send_file(song_id, head)
+            return
         if RIPPER.uses_drive and not CACHE.external:
             self.send_error(503, "Extraction en cours : lecture indisponible")
             return

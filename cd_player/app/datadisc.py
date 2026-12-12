@@ -139,11 +139,21 @@ def audio_info(fileobj, ext):
         raw = audio.tags or {}
         for key, names in (("artist", ("artist", "\xa9ART", "Author", "ARTIST")),
                            ("album", ("album", "\xa9alb", "WM/AlbumTitle", "ALBUM")),
-                           ("title", ("title", "\xa9nam", "Title", "TITLE"))):
+                           ("title", ("title", "\xa9nam", "Title", "TITLE")),
+                           ("albumartist", ("albumartist", "aART", "WM/AlbumArtist",
+                                            "ALBUMARTIST", "album artist")),
+                           ("tracknumber", ("tracknumber", "trkn", "WM/TrackNumber",
+                                            "TRACKNUMBER")),
+                           ("discnumber", ("discnumber", "disk", "WM/PartOfSet", "DISCNUMBER")),
+                           ("date", ("date", "\xa9day", "WM/Year", "DATE", "year")),
+                           ("genre", ("genre", "\xa9gen", "WM/Genre", "GENRE"))):
             for name in names:
                 value = raw.get(name) if hasattr(raw, "get") else None
                 if value:
-                    tags[key] = str(value[0] if isinstance(value, list) else value)
+                    value = value[0] if isinstance(value, list) else value
+                    if isinstance(value, tuple):  # MP4 track/disc: (number, total)
+                        value = value[0]
+                    tags[key] = str(value)
                     break
     except Exception:  # noqa: BLE001 - tags are a bonus
         pass

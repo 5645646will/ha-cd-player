@@ -92,17 +92,20 @@ class MusicAssistant:
         result.sort(key=lambda p: p["name"].lower())
         return result
 
-    def play_album(self, player_id, album_item_id):
-        """Play the CD album (Subsonic id `album_item_id`) on a player.
+    def play_album(self, player_id, album_item_ids):
+        """Play the disc's album(s) (Subsonic ids) on a player.
 
         The provider URI works before the library sync has copied the album.
         """
+        if isinstance(album_item_ids, str):
+            album_item_ids = [album_item_ids]
         instances = self.subsonic_instances()
         if not instances:
             raise RuntimeError("Aucun provider Open Subsonic trouvé dans Music Assistant.")
-        uri = f"{instances[0]}://album/{album_item_id}"
-        self.command("player_queues/play_media", queue_id=player_id, media=uri, option="replace")
-        return uri
+        uris = [f"{instances[0]}://album/{item}" for item in album_item_ids]
+        self.command("player_queues/play_media", queue_id=player_id,
+                     media=uris if len(uris) > 1 else uris[0], option="replace")
+        return uris
 
 
 def player_is_on(player):

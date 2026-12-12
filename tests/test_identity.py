@@ -127,7 +127,7 @@ class AutoplayTest(unittest.TestCase):
 
     def test_plays_when_on(self):
         self.assertEqual(self.run_with({"available": True, "powered": True}),
-                         [("salon", "al-disc-two")])
+                         [("salon", ["al-disc-two"])])
 
     def test_player_without_power_control_counts_as_on(self):
         self.assertTrue(self.run_with({"available": True, "powered": None}))

@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "app"))
 os.environ.setdefault("MEDIA_ROOT", tempfile.mkdtemp())
 import datadisc  # noqa: E402
 import ripper  # noqa: E402
+import subsonic  # noqa: E402
 
 try:
     import mutagen  # noqa: F401
@@ -81,6 +82,24 @@ class DataDiscTests(unittest.TestCase):
             self.assertEqual(copied.read(), original.read())
         self.assertTrue(os.path.exists(os.path.join(folder, "cover.jpg")))
         shutil.rmtree(folder, True)
+
+    def test_subsonic_albums_from_tags(self):
+        disc = datadisc.read_data_disc(self.iso)
+        library = subsonic.DataLibrary(disc)
+        albums = library.all_albums()
+        self.assertEqual([(a["name"], a["artist"], a["songCount"]) for a in albums],
+                         [("Album", "Artiste", 2)])
+        payload, failure = subsonic.answer("getAlbum", {"id": albums[0]["id"]}, library)
+        self.assertIsNone(failure)
+        songs = payload["album"]["song"]
+        self.assertEqual([s["suffix"] for s in songs], ["mp3", "flac"])
+        self.assertEqual(songs[0]["contentType"], "audio/mpeg")
+        self.assertEqual(songs[0]["bitRate"], 192)
+        self.assertEqual(songs[1]["samplingRate"], 48000)
+        self.assertEqual(library.file_of(songs[1]["id"])["path"], "Album/02 Deux.flac")
+        self.assertEqual(library.cover_file(albums[0]["id"])["path"], "cover.jpg")
+        payload, _ = subsonic.answer("getArtists", {}, library)
+        self.assertEqual(payload["artists"]["index"][0]["artist"][0]["name"], "Artiste")
 
 
 if __name__ == "__main__":
