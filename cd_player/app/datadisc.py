@@ -317,43 +317,44 @@ def _bitrate_mode(info):
     return None
 
 
-def read_data_disc(device):
-    """Describe the inserted data disc: label, audio files and their format."""
+INFO_KEYS = ("codec", "lossless", "sample_rate", "bits", "channels", "bitrate",
+             "bitrate_mode", "duration", "tags")
+
+
+def read_data_disc(device, analyse=True):
+    """Describe the inserted data disc: label, audio files and their format.
+
+    With analyse=False only the file list is read (seconds): each audio
+    file's header is read later by analyse(), which needs a seek per file
+    and takes a minute on a full MP3 CD.
+    """
     with DiscFiles(device) as disc:
         files = disc.walk()
         label = disc.volume_label()
         audio = []
         extras = []
-        started = time.monotonic()
         for entry in files:
             ext = os.path.splitext(entry["path"])[1].lower()
             if ext in AUDIO_TYPES:
-                item = dict(entry, ext=ext, codec=AUDIO_TYPES[ext],
-                            lossless=AUDIO_TYPES[ext] in LOSSLESS)
-                if len(audio) < MAX_ANALYSED and time.monotonic() - started < ANALYSE_SECONDS:
-                    try:
-                        with disc.open(entry["iso_path"], entry["facade"]) as handle:
-                            info = audio_info(handle, ext)
-                    except Exception:  # noqa: BLE001 - keep the file, without details
-                        info = None
-                    if info:
-                        item.update(info)
-                audio.append(item)
+                audio.append(dict(entry, ext=ext, codec=AUDIO_TYPES[ext],
+                                  lossless=AUDIO_TYPES[ext] in LOSSLESS))
             elif ext in COPY_EXTRA:
                 extras.append(dict(entry, ext=ext))
         facade, session, problems = disc.facade, disc.session, disc.problems
         names = ", ".join(disc.facades)
+        if analyse:
+            _analyse_open(disc, audio)
     digest = hashlib.sha1(
         ("|".join([label or ""] + [f"{f['path']}:{f['size']}" for f in files]))
         .encode("utf-8")
     ).hexdigest()[:20]
-    return {
+    result = {
         "kind": "data",
+        "disc_id": f"data-{digest}",
+        "volume": label,
         "filesystem": {"names": facade.replace("_path", ""), "session_start": session,
                        "available": names, "problems": problems,
                        "first_files": [f["path"] for f in files[:10]]},
-        "disc_id": f"data-{digest}",
-        "volume": label,
         "file_count": len(files),
         "audio_files": audio,
         "extra_files": extras,
@@ -361,7 +362,70 @@ def read_data_disc(device):
         "summary": summarize(audio),
         "track_count": len(audio),
         "tracks": [],
+        "analysis": {"done": len(audio) if analyse else 0, "total": len(audio),
+                     "running": False},
     }
+    return result
+
+
+def _analyse_open(disc, audio, progress=None, stop=None):
+    started = time.monotonic()
+    for index, item in enumerate(audio):
+        if stop is not None and stop():
+            return False
+        if index < MAX_ANALYSED and time.monotonic() - started < ANALYSE_SECONDS \
+                and "duration" not in item:
+            try:
+                with disc.open(item["iso_path"], item.get("facade")) as handle:
+                    info = audio_info(handle, item["ext"])
+            except Exception:  # noqa: BLE001 - keep the file, without details
+                info = None
+            if info:
+                item.update(info)
+        if progress is not None:
+            progress(index + 1)
+    return True
+
+
+def apply_known(result, known):
+    """Copy saved header info ({path: info}) onto the files. True if all known."""
+    missing = 0
+    for item in result["audio_files"]:
+        info = (known or {}).get(item["path"])
+        if info:
+            item.update({k: info[k] for k in INFO_KEYS if k in info})
+        else:
+            missing += 1
+    finish(result)
+    return missing == 0
+
+
+def known_info(result):
+    """{path: info} of the analysed files, to save."""
+    return {item["path"]: {k: item[k] for k in INFO_KEYS if k in item}
+            for item in result["audio_files"] if "duration" in item}
+
+
+def analyse(device, result, stop=None):
+    """Read every audio file's header, updating `result` as it goes."""
+    analysis = result["analysis"]
+    analysis.update(running=True, done=0)
+
+    def progress(done):
+        analysis["done"] = done
+
+    try:
+        with DiscFiles(device) as disc:
+            complete = _analyse_open(disc, result["audio_files"], progress, stop)
+    finally:
+        analysis["running"] = False
+    finish(result)
+    return complete
+
+
+def finish(result):
+    result["summary"] = summarize(result["audio_files"])
+    result["analysis"]["done"] = result["analysis"]["total"]
 
 
 def summarize(audio):

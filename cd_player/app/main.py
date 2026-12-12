@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -115,6 +115,8 @@ def device_status():
                 result["disc_present"] = True
                 result["disc_id"] = disc["disc_id"]
                 result["track_count"] = disc["track_count"]
+                if disc.get("analysis"):
+                    result["analysis"] = dict(disc["analysis"])
             except NoDiscError:
                 # An empty drive is a normal state; the UI polls for insertion.
                 forget_disc()
@@ -189,10 +191,13 @@ def _drop_disc():
 
 
 def _read_toc_job(generation):
+    started = time.monotonic()
     try:
         result = read_disc_toc()
     except Exception as exc:  # noqa: BLE001 - handed to get_disc()
         result = exc
+    print(f"[CD Player] Disc read in {time.monotonic() - started:.1f} s"
+          f"{' (failed)' if isinstance(result, Exception) else ''}.", flush=True)
     _toc_job["result"] = (generation, result)
 
 
@@ -443,17 +448,70 @@ def read_disc_toc():
 
 def read_data_disc():
     print("[CD Player] Data disc: reading its files.", flush=True)
-    disc = datadisc.read_data_disc(DEVICE)
+    started = time.monotonic()
+    disc = datadisc.read_data_disc(DEVICE, analyse=False)
     fs = disc.get("filesystem") or {}
     print(f"[CD Player] Data disc: {len(disc['audio_files'])} audio file(s) among "
-          f"{disc['file_count']} file(s) (names: {fs.get('names')}, "
-          f"session start: {fs.get('session_start')}).", flush=True)
+          f"{disc['file_count']} file(s) in {time.monotonic() - started:.1f} s "
+          f"(names: {fs.get('names')}, session start: {fs.get('session_start')}).",
+          flush=True)
     if not disc["audio_files"]:
         sample = ", ".join(fs.get("first_files") or []) or "none"
         print(f"[CD Player] Data disc: first files: {sample}", flush=True)
     for problem in fs.get("problems") or []:
         print(f"[CD Player] Data disc: skipped {problem}", flush=True)
+    running = _analysis.get("disc")
+    if running is not None and running["disc_id"] == disc["disc_id"] \
+            and running["analysis"]["running"]:
+        return running  # Read again while its files are being analysed.
+    if disc["audio_files"] and not datadisc.apply_known(
+            disc, discstore.load_files(disc["disc_id"])):
+        disc["analysis"].update(running=True, done=0)
+        _analysis["disc"] = disc
+        threading.Thread(target=_analyse_data_disc, args=(disc,), daemon=True).start()
     return disc
+
+
+_analysis = {"disc": None}
+
+
+def _analyse_data_disc(disc):
+    """Read the audio files' headers in the background, then tell MA."""
+    started = time.monotonic()
+
+    def gone():
+        current = _disc_cache
+        return (_last_drive_status in (CDS_NO_DISC, CDS_TRAY_OPEN)
+                or (current is not None and current.get("disc_id") != disc["disc_id"]))
+
+    try:
+        complete = datadisc.analyse(DEVICE, disc, stop=gone)
+    except Exception as exc:  # noqa: BLE001 - the files stay listed, without details
+        disc["analysis"]["running"] = False
+        print(f"[CD Player] Data disc: file analysis failed: {exc}", flush=True)
+        return
+    print(f"[CD Player] Data disc: {disc['analysis']['total']} file(s) analysed in "
+          f"{time.monotonic() - started:.0f} s.", flush=True)
+    if not complete:
+        return
+    try:
+        discstore.save_files(disc["disc_id"], datadisc.known_info(disc))
+    except (OSError, ValueError) as exc:
+        print(f"[CD Player] Data disc: info not saved: {exc}", flush=True)
+    if _data_library["disc_id"] == disc["disc_id"]:
+        _data_library["disc_id"] = None  # Albums now come from the tags.
+
+
+def wait_for_analysis(disc_id, timeout=150):
+    """Until the data disc's files are analysed, so MA gets albums from tags."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current = _disc_cache
+        if not current or current.get("disc_id") != disc_id:
+            return
+        if not (current.get("analysis") or {}).get("running"):
+            return
+        time.sleep(1)
 
 
 def is_data(disc):
@@ -1190,6 +1248,21 @@ def supervisor_get(path):
         return None
 
 
+def music_assistant_link_cached():
+    """The link without waiting: the Supervisor is asked in the background."""
+    if _ma_link.get("until", 0) <= time.time() and not _ma_link.get("asking"):
+        _ma_link["asking"] = True
+
+        def ask():
+            try:
+                music_assistant_link()
+            finally:
+                _ma_link["asking"] = False
+
+        threading.Thread(target=ask, daemon=True).start()
+    return _ma_link.get("path") or f"/{MA_ADDON_SLUGS[0]}"
+
+
 def music_assistant_link():
     """Home Assistant path of Music Assistant's sidebar page.
 
@@ -1261,6 +1334,8 @@ def library_watcher():
         if disc_id == last:
             continue
         last = disc_id
+        if disc_id and disc_id.startswith("data-"):
+            wait_for_analysis(disc_id)
         if disc_id:
             try:
                 current_disc()  # Starts the read-ahead right away.
@@ -1372,6 +1447,7 @@ def disc_details(disc):
         return {
             "disc_id": disc["disc_id"], "kind": "data", "volume": toc.get("volume"),
             "summary": toc["summary"], "audio_bytes": toc["audio_bytes"],
+            "analysis": dict(toc.get("analysis") or {}),
             "file_count": toc["file_count"], "tracks": [],
             "files": [dict({k: f.get(k) for k in keys},
                            title=(f.get("tags") or {}).get("title"),
@@ -1797,7 +1873,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/status", "/api/status/"):
             status = device_status()
             status["subsonic_port"] = SUBSONIC_PORT
-            status["music_assistant_link"] = music_assistant_link()
+            status["music_assistant_link"] = music_assistant_link_cached()
             status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
             status["disc_store"] = discstore.usage()
             status["rip"] = dict(RIPPER.status, settings=rip_settings())

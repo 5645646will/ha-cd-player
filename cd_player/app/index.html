@@ -258,7 +258,7 @@ const api=async(path,body)=>{
  if(!r.ok)throw new Error(d.message||d.error||('HTTP '+r.status));
  return d;
 };
-const mb=b=>b>=1e9?(b/1e9).toFixed(1).replace('.',',')+' Go':(b<1e7?(b/1e6).toFixed(1).replace('.',','):Math.round(b/1e6))+' Mo';
+const mb=b=>b<1e6?(b?Math.max(1,Math.round(b/1e3)):0)+' Ko':b>=1e9?(b/1e9).toFixed(1).replace('.',',')+' Go':(b<1e7?(b/1e6).toFixed(1).replace('.',','):Math.round(b/1e6))+' Mo';
 const dur=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),r=String(s%60).padStart(2,'0');return h?h+':'+String(m).padStart(2,'0')+':'+r:m+':'+r;};
 function notice(text){const n=$('notice');n.textContent=text||'';show(n,!!text);}
 
@@ -329,7 +329,10 @@ function renderFormatInfo(){
   for(const g of t.summary){const row=document.createElement('div');row.className='badges';
    row.append(chip(g.lossless?'sans perte':'avec perte',g.lossless?'ok':'warn'));
    const span=document.createElement('span');span.textContent=fmtLine(g);row.append(span);box.append(row);}
-  if(!t.summary.length)box.textContent='Aucun fichier audio sur ce disque.';
+  const an=t.analysis||{};
+  if(an.running){const n=document.createElement('div');n.className='muted';n.id='analysis';
+   n.textContent='Analyse des fichiers (format, tags)… '+(an.done||0)+' / '+an.total;box.append(n);}
+  else if(!t.summary.length)box.textContent='Aucun fichier audio sur ce disque.';
   return;
  }
  const f=t.format||{};const row=document.createElement('div');row.className='badges';
@@ -487,6 +490,11 @@ async function loadDisc(){
 
 function renderStatus(d){
  state.status=d;
+ const an=d.analysis,det=state.details;
+ if(det&&det.kind==='data'&&det.analysis&&det.analysis.running&&d.disc_id===state.discId){
+  if(an&&!an.running)loadDisc();
+  else if(an&&$('analysis'))$('analysis').textContent='Analyse des fichiers (format, tags)… '+an.done+' / '+an.total;
+ }
  const rip=d.rip||{},ripping=rip.state==='running';
  const pill=$('pill');
  if(!d.exists){pill.className='pill warn';pill.textContent='Lecteur introuvable';}
