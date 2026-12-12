@@ -313,7 +313,9 @@ function renderDataDisc(){
  const secs=t.files.reduce((a,f)=>a+(f.duration||0),0);
  $('meta').textContent=[t.files.length+' fichier'+(t.files.length>1?'s':'')+' audio',secs?dur(secs):null,mb(t.audio_bytes)].filter(Boolean).join(' · ');
  show($('edition-box'),false);show($('manual'),false);show($('edit-titles'),false);
- show($('cover'),false);show($('nocover'),true);
+ const img=$('cover'),src='./api/cover?d='+encodeURIComponent(state.discId);
+ if(img.dataset.src!==src){img.dataset.src=src;show(img,false);show($('nocover'),true);
+  img.onload=()=>{show(img,true);show($('nocover'),false);};img.onerror=()=>{};img.src=src;}
  renderFormatInfo();
  $('tracks-title').textContent='Fichiers';
  const box=$('tracks');box.textContent='';
@@ -423,6 +425,7 @@ function renderStatus(d){
  const pill=$('pill');
  if(!d.exists){pill.className='pill warn';pill.textContent='Lecteur introuvable';}
  else if(ripping){pill.className='pill warn';pill.textContent='● Extraction en cours';}
+ else if(d.disc_present&&!d.disc_id){pill.className='pill info';pill.textContent='● Lecture du disque…';}
  else if(d.disc_present){
   const isDataDisc=state.details&&state.details.kind==='data';
   const unknown=!isDataDisc&&state.identity&&!state.identity.identified;
@@ -430,8 +433,10 @@ function renderStatus(d){
   pill.textContent=d.streaming?'● Lecture en cours':(isDataDisc?'● CD de données':(unknown?'● Disque non reconnu':'● Disque prêt'));
  }else if(d.drive_status==='tray_open'){pill.className='pill';pill.textContent='Tiroir ouvert';}
  else{pill.className='pill';pill.textContent='Aucun disque';}
- show($('empty'),!d.disc_present);show($('disc'),!!d.disc_present);
- $('empty-title').textContent=d.drive_status==='tray_open'?'Tiroir ouvert':'Insérez un CD';
+ const loading=d.disc_present&&!d.disc_id;
+ show($('empty'),!d.disc_present||loading);show($('disc'),!!d.disc_present&&!loading);
+ $('empty-title').textContent=loading?'Lecture du disque…':(d.drive_status==='tray_open'?'Tiroir ouvert':'Insérez un CD');
+ $('empty-hint').textContent=loading?'Un CD de fichiers peut prendre jusqu’à une minute.':'Un CD audio ou un CD de fichiers (MP3, FLAC…) apparaîtra ici et dans Music Assistant.';
  $('insert').disabled=!!d.disc_present;
  if(d.read_ahead_mode&&document.activeElement!==$('ra-mode'))$('ra-mode').value=d.read_ahead_mode;
  $('eject').disabled=ripping;
@@ -447,12 +452,11 @@ function renderStatus(d){
  const sync=d.music_assistant_sync||{};
  $('b-ma').textContent=sync.token_set?(sync.ok===false?'Music Assistant : '+sync.message:'Visible dans Music Assistant'):'Music Assistant : mise à jour manuelle';
  $('b-ma').className='pill '+(sync.ok===false?'warn':'info');show($('b-ma'),true);
- if(isData){$('b-ma').textContent='Pas encore lisible dans Music Assistant';$('b-ma').className='pill';}
  const st=d.settings||{},auto=d.autoplay||{};
  const pname=(state.players||[]).find(p=>p.id===st.autoplay_player);
  $('b-auto').textContent=auto.message||(st.autoplay&&pname?'Lecture auto : '+pname.name:'');
  $('b-auto').className='pill'+(auto.ok===false?' warn':'');
- show($('b-auto'),!!$('b-auto').textContent&&!isData);
+ show($('b-auto'),!!$('b-auto').textContent);
  // Rip
  const s=rip.settings||{};
  if(!state.ripInit&&s.format){state.ripInit=true;state.format=s.format;$('secure').checked=s.mode==='secure';renderFormats();}
@@ -478,7 +482,10 @@ function renderStatus(d){
  $('diag').textContent=JSON.stringify({status:d,identity:state.identity},null,2);
  if(d.disc_present&&d.disc_id&&d.disc_id!==state.discId){
   state.discId=d.disc_id;state.identity=null;state.details=null;state.editing=false;$('m-tracks').dataset.disc='';loadDisc();
- }else if(!d.disc_present&&state.discId){state.discId=null;state.identity=null;}
+ }else if((!d.disc_present||!d.disc_id)&&state.discId){
+  state.discId=null;state.identity=null;state.details=null;
+  const img=$('cover');img.removeAttribute('src');img.dataset.src='';show(img,false);show($('nocover'),true);
+ }
  else if(d.disc_present)renderTracks();
 }
 

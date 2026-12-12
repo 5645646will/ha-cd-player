@@ -137,6 +137,16 @@ class Library:
     def songs(self):
         return [self.song(track) for track in self.disc["tracks"]]
 
+    # Lists used by answer(): one artist, one album for an audio CD.
+    def all_artists(self):
+        return [self.artist()]
+
+    def all_albums(self):
+        return [self.album()]
+
+    def all_songs(self):
+        return self.songs()
+
     def find_song(self, song_id):
         prefix = f"tr-{self.disc_id}-"
         if not song_id or not song_id.startswith(prefix):
@@ -185,11 +195,19 @@ def answer(method, params, library):
     call fails. `library` is None when no disc is inserted.
     """
     lib = library
-    artists = [lib.artist()] if lib else []
-    albums = [lib.album()] if lib else []
-    songs = lib.songs() if lib else []
-    index = [{"name": artists[0]["name"][:1].upper() or "#", "artist": artists}] if lib else []
+    artists = lib.all_artists() if lib else []
+    albums = lib.all_albums() if lib else []
+    songs = lib.all_songs() if lib else []
+    letters = {}
+    for artist in artists:
+        letters.setdefault((artist["name"][:1] or "#").upper(), []).append(artist)
+    index = [{"name": letter, "artist": letters[letter]} for letter in sorted(letters)]
     item_id = params.get("id")
+    artist = next((a for a in artists if a["id"] == item_id), None)
+    album = next((a for a in albums if a["id"] == item_id), None)
+
+    def album_songs(album_id):
+        return [song for song in songs if song["albumId"] == album_id]
 
     if method in ("ping", "scrobble", "star", "unstar", "setRating", "savePlayQueue"):
         return {}, None
@@ -204,32 +222,34 @@ def answer(method, params, library):
     if method == "getIndexes":
         return {"indexes": {"ignoredArticles": "", "lastModified": 0, "index": index}}, None
     if method == "getArtist":
-        if lib and item_id == lib.artist_id:
-            return {"artist": dict(lib.artist(), album=albums)}, None
+        if artist:
+            return {"artist": dict(artist, album=[
+                a for a in albums if a["artistId"] == item_id])}, None
         return None, (70, "Artist not found")
     if method in ("getArtistInfo", "getArtistInfo2"):
         return {"artistInfo2" if method.endswith("2") else "artistInfo": {}}, None
     if method in ("getAlbumInfo", "getAlbumInfo2"):
         return {"albumInfo": {}}, None
     if method == "getAlbum":
-        if lib and item_id == lib.album_id:
-            return {"album": lib.album(with_songs=True)}, None
+        if album:
+            return {"album": dict(album, song=album_songs(item_id))}, None
         return None, (70, "Album not found")
     if method in ("getAlbumList", "getAlbumList2"):
         key = "albumList2" if method.endswith("2") else "albumList"
         return {key: {"album": _page(albums, params, "size", "offset", 10)}}, None
     if method == "getSong":
-        track = lib.find_song(item_id) if lib else None
-        if track:
-            return {"song": lib.song(track)}, None
+        song = next((s for s in songs if s["id"] == item_id), None)
+        if song:
+            return {"song": song}, None
         return None, (70, "Song not found")
     if method == "getMusicDirectory":
-        if lib and item_id == lib.artist_id:
-            return {"directory": {"id": item_id, "name": lib.artist_name,
-                                  "child": albums}}, None
-        if lib and item_id == lib.album_id:
-            return {"directory": {"id": item_id, "name": albums[0]["name"],
-                                  "parent": lib.artist_id, "child": songs}}, None
+        if artist:
+            return {"directory": {"id": item_id, "name": artist["name"], "child": [
+                a for a in albums if a["artistId"] == item_id]}}, None
+        if album:
+            return {"directory": {"id": item_id, "name": album["name"],
+                                  "parent": album["artistId"],
+                                  "child": album_songs(item_id)}}, None
         if item_id == "1":
             return {"directory": {"id": "1", "name": "CD", "child": albums}}, None
         return None, (70, "Directory not found")
@@ -289,3 +309,145 @@ def answer(method, params, library):
                          "jukeboxRole": False, "shareRole": False,
                          "videoConversionRole": False, "folder": [1]}}, None
     return None, (70, f"Method {method} not supported")
+
+
+CONTENT_TYPES = {
+    ".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav", ".ogg": "audio/ogg",
+    ".oga": "audio/ogg", ".opus": "audio/ogg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".wma": "audio/x-ms-wma", ".aif": "audio/aiff", ".aiff": "audio/aiff",
+    ".ape": "audio/x-ape", ".wv": "audio/x-wavpack", ".dsf": "audio/x-dsf",
+    ".dff": "audio/x-dff",
+}
+
+
+def _number(value):
+    """'3/12' or '3' -> 3, else None."""
+    try:
+        return int(str(value).split("/", 1)[0].strip())
+    except (TypeError, ValueError):
+        return None
+
+
+class DataLibrary:
+    """Subsonic objects for a data disc of music files.
+
+    Files are grouped into albums by their album tag (with the album artist),
+    else by folder. Ids: artist "dar-<disc>-<n>", album "dal-<disc>-<n>",
+    song "df-<disc>-<index in audio_files>".
+    """
+
+    def __init__(self, disc):
+        self.disc_id = disc["disc_id"]
+        self.disc = disc
+        groups = {}
+        for index, item in enumerate(disc["audio_files"]):
+            tags = item.get("tags") or {}
+            folder = item["path"].rsplit("/", 1)[0] if "/" in item["path"] else ""
+            if tags.get("album"):
+                key = ("tag", tags.get("albumartist") or "", tags["album"])
+            else:
+                key = ("folder", folder)
+            groups.setdefault(key, []).append((index, item))
+        self._artists, self._albums, self._songs = {}, [], []
+        self.album_folders = {}
+        for number, (key, items) in enumerate(sorted(groups.items(), key=lambda kv: (
+                kv[0][-1] or "").lower())):
+            album_id = f"dal-{self.disc_id}-{number}"
+            tags = [i[1].get("tags") or {} for i in items]
+            artist_names = {t.get("albumartist") or t.get("artist") for t in tags} - {None}
+            artist_name = artist_names.pop() if len(artist_names) == 1 else (
+                "Artistes divers" if artist_names else (disc.get("volume") or "CD de données"))
+            artist_id = self._artist_id(artist_name)
+            name = key[2] if key[0] == "tag" else (
+                key[1].rsplit("/", 1)[-1] or disc.get("volume") or "CD de données")
+            year = next((_number(t.get("date", "")[:4]) for t in tags if t.get("date")), None)
+            songs = []
+            for position, (index, item) in enumerate(items, start=1):
+                tag = item.get("tags") or {}
+                ext = item.get("ext") or ("." + item["path"].rsplit(".", 1)[-1].lower())
+                song = {
+                    "id": f"df-{self.disc_id}-{index}",
+                    "parent": album_id, "albumId": album_id, "artistId": artist_id,
+                    "isDir": False,
+                    "title": tag.get("title") or item["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0],
+                    "album": name,
+                    "artist": tag.get("artist") or artist_name,
+                    "track": _number(tag.get("tracknumber")) or position,
+                    "discNumber": _number(tag.get("discnumber")) or 1,
+                    "coverArt": album_id,
+                    "duration": int(round(item.get("duration") or 0)),
+                    "size": item["size"],
+                    "contentType": CONTENT_TYPES.get(ext, "application/octet-stream"),
+                    "suffix": ext.lstrip("."),
+                    "path": item["path"],
+                    "isVideo": False, "type": "music", "mediaType": "song",
+                }
+                for field, key_ in (("bitRate", "bitrate"), ("bitDepth", "bits"),
+                                    ("samplingRate", "sample_rate"),
+                                    ("channelCount", "channels")):
+                    if item.get(key_):
+                        song[field] = item[key_]
+                if year:
+                    song["year"] = year
+                if tag.get("genre"):
+                    song["genre"] = tag["genre"]
+                songs.append(song)
+            songs.sort(key=lambda s: (s["discNumber"], s["track"], s["title"].lower()))
+            album = {
+                "id": album_id, "name": name, "title": name, "artist": artist_name,
+                "artistId": artist_id, "parent": artist_id, "coverArt": album_id,
+                "songCount": len(songs), "duration": sum(s["duration"] for s in songs),
+                "created": "2000-01-01T00:00:00Z", "isDir": True,
+            }
+            if year:
+                album["year"] = year
+            self._albums.append(album)
+            self._songs.extend(songs)
+            self.album_folders[album_id] = sorted({
+                i[1]["path"].rsplit("/", 1)[0] if "/" in i[1]["path"] else "" for i in items})
+        for artist in self._artists.values():
+            artist["albumCount"] = sum(1 for a in self._albums if a["artistId"] == artist["id"])
+            artist["coverArt"] = next(a["id"] for a in self._albums
+                                      if a["artistId"] == artist["id"])
+
+    def _artist_id(self, name):
+        if name not in self._artists:
+            self._artists[name] = {"id": f"dar-{self.disc_id}-{len(self._artists)}",
+                                   "name": name}
+        return self._artists[name]["id"]
+
+    def all_artists(self):
+        return list(self._artists.values())
+
+    def all_albums(self):
+        return list(self._albums)
+
+    def all_songs(self):
+        return list(self._songs)
+
+    def file_of(self, song_id):
+        """audio_files entry for a song id of this disc, or None."""
+        prefix = f"df-{self.disc_id}-"
+        if not song_id or not song_id.startswith(prefix) or not song_id[len(prefix):].isdigit():
+            return None
+        index = int(song_id[len(prefix):])
+        files = self.disc["audio_files"]
+        return files[index] if index < len(files) else None
+
+    def cover_file(self, album_id):
+        """Image file in the album's folder (cover/folder/front first), or None."""
+        folders = self.album_folders.get(album_id)
+        if folders is None:
+            return None
+        images = [f for f in self.disc.get("extra_files", [])
+                  if f.get("ext") in (".jpg", ".jpeg", ".png")
+                  and (f["path"].rsplit("/", 1)[0] if "/" in f["path"] else "") in folders]
+        if not images:
+            images = [f for f in self.disc.get("extra_files", [])
+                      if f.get("ext") in (".jpg", ".jpeg", ".png") and "/" not in f["path"]]
+
+        def rank(f):
+            name = f["path"].rsplit("/", 1)[-1].lower()
+            return (0 if name.startswith(("cover", "folder", "front")) else 1, name)
+
+        return min(images, key=rank) if images else None

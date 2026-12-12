@@ -541,6 +541,76 @@ class HaStateTests(unittest.TestCase):
         self.assertEqual(main.ha_state()["rip_format"], "opus")
 
 
+class DiscChangeTests(unittest.TestCase):
+    def setUp(self):
+        install_fake_disc()
+        main.get_disc()
+        self.saved = (main.read_drive_status, main.TOC_WAIT_SECONDS)
+        main.TOC_WAIT_SECONDS = 0.1
+
+    def tearDown(self):
+        main.read_drive_status, main.TOC_WAIT_SECONDS = self.saved
+        main._disc_cache = None
+        install_fake_disc()
+
+    def test_old_disc_is_forgotten_while_the_new_one_is_read(self):
+        main._disc_cache = dict(FAKE_TOC)
+        self.assertEqual(main.current_disc()["disc_id"], DISC)
+        answers = iter([(main.CDS_DISC_OK, True)])
+        main.read_drive_status = lambda: next(answers, (main.CDS_DISC_OK, False))
+
+        def slow_read():
+            time.sleep(0.5)
+            return dict(FAKE_TOC, disc_id="new-disc")
+
+        main.read_disc_toc = slow_read
+        with self.assertRaises(main.DiscReading):
+            main.get_disc()
+        self.assertIsNone(main._state["disc_id"])  # Old cover/titles gone at once.
+        with self.assertRaises(main.DiscReading):
+            main.get_disc()  # Still reading: no waiting for the whole read.
+        time.sleep(0.6)
+        self.assertEqual(main.get_disc()["disc_id"], "new-disc")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg missing")
+class DataDiscStreamTests(ServerTest):
+    def setUp(self):
+        import datadisc
+        sys.path.insert(0, HERE)
+        from test_datadisc import make_iso, pycdlib
+        if pycdlib is None:
+            self.skipTest("pycdlib missing")
+        self.folder = tempfile.mkdtemp()
+        self.iso = make_iso(self.folder)
+        self.saved = (main.DEVICE, main.read_disc_toc)
+        main.DEVICE = self.iso
+        main.read_disc_toc = lambda: datadisc.read_data_disc(self.iso)
+        main.forget_disc()
+
+    def tearDown(self):
+        main.DEVICE, main.read_disc_toc = self.saved
+        shutil.rmtree(self.folder, True)
+        install_fake_disc()
+
+    def test_files_are_served_as_they_are(self):
+        albums = self.api("getAlbumList2", type="newest")["albumList2"]["album"]
+        self.assertEqual([a["name"] for a in albums], ["Album"])
+        songs = self.api("getAlbum", id=albums[0]["id"])["album"]["song"]
+        with open(os.path.join(self.folder, "a.mp3"), "rb") as handle:
+            original = handle.read()
+        query = urllib.parse.urlencode(dict(u="ma", p="x", v="1.16.1", c="t", id=songs[0]["id"]))
+        resp, data = self.request("GET", "/rest/stream.view?" + query)
+        self.assertEqual((resp.status, resp.getheader("Content-Type")), (200, "audio/mpeg"))
+        self.assertEqual(data, original)
+        resp, data = self.request("GET", "/rest/stream.view?" + query,
+                                  headers={"Range": "bytes=100-199"})
+        self.assertEqual((resp.status, data), (206, original[100:200]))
+        resp, data = self.request("GET", "/rest/getCoverArt.view?" + urllib.parse.urlencode(
+            dict(u="ma", p="x", v="1.16.1", c="t", id=albums[0]["id"])))
+        self.assertEqual(data, original)  # cover.jpg is a copy of a.mp3 in the test ISO
+
+
 class EjectTests(unittest.TestCase):
     def test_refused_while_ripping(self):
         saved = ripper.Ripper.running
