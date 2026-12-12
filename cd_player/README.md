@@ -4,7 +4,7 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.10.2 makes the inserted CD a source in Music Assistant:
+Version 0.10.3 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that

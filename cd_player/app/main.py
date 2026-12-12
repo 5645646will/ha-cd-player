@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.10.2"
+VERSION = "0.10.3"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -1136,36 +1136,46 @@ def autoplay(disc_id):
         print(f"[CD Player] Autoplay failed: {exc}", flush=True)
 
 
-MA_ADDON_SLUG = "d5369777_music_assistant"  # the official Music Assistant add-on
+MA_ADDON_SLUGS = ("d5369777_music_assistant", "d5369777_music_assistant_beta",
+                  "d5369777_music_assistant_dev")
 _ma_link = {}
 
 
-def music_assistant_link():
-    """Home Assistant path of Music Assistant's page (its add-on's Ingress panel).
-
-    The Supervisor's add-on list gives the exact slug (beta builds have their
-    own); when it cannot be read, the official add-on's slug is used.
-    """
-    if "path" in _ma_link:
-        return _ma_link["path"]
-    slug = MA_ADDON_SLUG
+def supervisor_get(path):
     token = os.environ.get("SUPERVISOR_TOKEN")
-    if token:
-        request = urllib.request.Request("http://supervisor/addons",
-                                         headers={"Authorization": f"Bearer {token}"})
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                addons = (json.loads(response.read().decode("utf-8")).get("data") or {}) \
-                    .get("addons") or []
-            found = [a.get("slug") for a in addons
-                     if "music assistant" in str(a.get("name", "")).lower()
-                     or str(a.get("slug", "")).endswith("music_assistant")]
-            found = [f for f in found if f]
-            if found:
-                slug = MA_ADDON_SLUG if MA_ADDON_SLUG in found else found[0]
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            pass
-    _ma_link["path"] = f"/hassio/ingress/{slug}"
+    if not token:
+        return None
+    request = urllib.request.Request(f"http://supervisor{path}",
+                                     headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8")).get("data")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def music_assistant_link():
+    """Home Assistant path of Music Assistant's sidebar page.
+
+    An add-on's Ingress page lives at /<slug> in the frontend (the old
+    /hassio/ingress/<slug> now sends you to the home page). The Supervisor
+    tells which Music Assistant add-on (stable, beta or dev) is installed.
+    """
+    now = time.time()
+    if _ma_link.get("until", 0) > now:
+        return _ma_link["path"]
+    found = None
+    for slug in MA_ADDON_SLUGS:
+        info = supervisor_get(f"/addons/{slug}/info")
+        if isinstance(info, dict) and info.get("version"):
+            found = slug
+            if info.get("state") == "started":
+                break
+    _ma_link["path"] = f"/{found or MA_ADDON_SLUGS[0]}"
+    _ma_link["until"] = now + (3600 if found else 60)
+    if found is None and not _ma_link.get("warned"):
+        _ma_link["warned"] = True
+        print("[CD Player] Music Assistant add-on not found through the Supervisor.", flush=True)
     return _ma_link["path"]
 
 
