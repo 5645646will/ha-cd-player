@@ -81,6 +81,7 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
  </div>
  <div style="display:flex;gap:8px;flex-wrap:wrap">
   <button id="resync">Mettre à jour Music Assistant</button>
+  <button id="insert"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="vertical-align:-3px;margin-right:6px"><path d="M5 9l7 8 7-8z"/><path d="M5 5h14"/></svg>Insérer</button>
   <button id="eject" class="light"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 15l7-8 7 8z"/><path d="M5 19h14"/></svg>Éjecter</button>
  </div>
 </header>
@@ -88,8 +89,8 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
 
 <section id="empty" class="card empty">
  <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2.5"/></svg>
- <h2 style="margin-top:12px">Insérez un CD audio</h2>
- <p class="muted">Il apparaîtra ici et dans Music Assistant.</p>
+ <h2 style="margin-top:12px" id="empty-title">Insérez un CD</h2>
+ <p class="muted" id="empty-hint">Un CD audio apparaîtra ici et dans Music Assistant. Un CD de fichiers (MP3, FLAC…) peut être copié.</p>
 </section>
 
 <div id="disc" class="stack hidden" style="gap:20px">
@@ -103,6 +104,7 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
     <h2 id="album"></h2>
     <div id="meta" class="small muted" style="margin-top:6px"></div>
    </div>
+   <div id="fmt-info" class="stack small" style="gap:6px"></div>
    <div id="edition-box" class="field hidden" style="max-width:520px">
     <label for="edition" id="edition-label">Édition MusicBrainz</label>
     <select id="edition"></select>
@@ -142,15 +144,19 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
 
  <div class="row">
   <div class="main-col">
-   <section class="card tracks"><h3>Pistes</h3><div id="tracks"></div></section>
+   <section class="card tracks"><h3 id="tracks-title">Pistes</h3><div id="tracks"></div></section>
   </div>
   <div class="side">
    <section class="card stack">
     <h3>Extraire le CD</h3>
+    <div id="audio-rip" class="stack">
     <div class="small muted" id="fmt-hint">Format</div>
     <div class="formats" id="formats" role="group" aria-label="Format d'extraction"></div>
     <div class="small muted">Tailles FLAC, MP3 et Opus : estimations, elles varient selon la musique.</div>
     <label class="check"><input type="checkbox" id="secure"> Mode sécurisé (vérifié, plus lent)</label>
+    <div class="small muted">La lecture continue pendant l'extraction : les pistes écoutées sont extraites en priorité.</div>
+    </div>
+    <div id="data-rip" class="small muted hidden"></div>
     <div class="small muted" id="dest"></div>
     <div id="rip-box" class="stack hidden" style="gap:6px">
      <div class="small" style="display:flex;justify-content:space-between"><span id="rip-msg"></span><span id="rip-pct"></span></div>
@@ -164,7 +170,15 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
    </section>
 
    <section class="card stack">
-    <h3>Lecture automatique</h3>
+    <h3>Lecture</h3>
+    <div class="field">
+     <label for="ra-mode">Lecture anticipée</label>
+     <select id="ra-mode">
+      <option value="track">Piste en cours et suivante</option>
+      <option value="disc">Tout le disque</option>
+      <option value="off">Désactivée</option>
+     </select>
+    </div>
     <label class="check"><input type="checkbox" id="auto"> Lancer la lecture à l'insertion</label>
     <label class="check"><input type="checkbox" id="auto-on"> Seulement si le lecteur est déjà allumé</label>
     <div class="field">
@@ -223,6 +237,10 @@ function formatSpecs(settings){
 
 let state={discId:null,identity:null,tracks:[],seconds:0,pcmBytes:0,format:null,status:null,editing:false,players:null};
 
+function renderFormatButton(){
+ const isData=state.details&&state.details.kind==='data';
+ $('rip').textContent=isData?'Copier les fichiers':'Extraire en '+(state.format||'flac').toUpperCase();
+}
 function renderFormats(){
  const s=state.status&&state.status.rip&&state.status.rip.settings||{};
  if(!state.format)state.format=s.format||'flac';
@@ -241,7 +259,7 @@ function renderFormats(){
   b.onclick=()=>{state.format=f.id;renderFormats();api('./api/settings',{rip_format:f.id}).catch(()=>{});};
   box.append(b);
  }
- $('rip').textContent='Extraire en '+state.format.toUpperCase();
+ renderFormatButton();
 }
 
 function selectedRelease(){
@@ -256,7 +274,71 @@ function releaseLabel(r){
  return (r.title||'?')+' · '+(parts.join(' · ')||'édition sans détail')+(r.exact_match===false?' (correspondance approximative)':'');
 }
 
+const khz=r=>r?(r/1000).toLocaleString('fr-FR')+' kHz':null;
+const range=(a,b)=>a==null?null:(a===b?a:a+'–'+b);
+function fmtLine(g){
+ return [g.codec+(g.files?' · '+g.files+' fichier'+(g.files>1?'s':''):''),
+  g.sample_rates&&g.sample_rates.length?g.sample_rates.map(khz).join(', '):null,
+  g.bits&&g.bits.length?g.bits.join('/')+' bits':null,
+  g.bitrate_min!=null?range(g.bitrate_min,g.bitrate_max)+' kbit/s'+(g.modes&&g.modes.length?' '+g.modes.join('/'):''):null,
+ ].filter(Boolean).join(' · ');
+}
+function chip(text,cls){const c=document.createElement('span');c.className='pill '+(cls||'');c.textContent=text;return c;}
+function renderFormatInfo(){
+ const box=$('fmt-info');box.textContent='';const t=state.details;if(!t)return;
+ if(t.kind==='data'){
+  for(const g of t.summary){const row=document.createElement('div');row.className='badges';
+   row.append(chip(g.lossless?'sans perte':'avec perte',g.lossless?'ok':'warn'));
+   const span=document.createElement('span');span.textContent=fmtLine(g);row.append(span);box.append(row);}
+  if(!t.summary.length)box.textContent='Aucun fichier audio sur ce disque.';
+  return;
+ }
+ const f=t.format||{};const row=document.createElement('div');row.className='badges';
+ row.append(chip('sans perte','ok'));
+ const span=document.createElement('span');
+ span.textContent='CD audio · PCM '+f.bits+' bits · '+khz(f.sample_rate)+' · '+(f.channels===2?'stéréo':f.channels+' canaux')+' · '+f.bitrate+' kbit/s';
+ row.append(span);box.append(row);
+ const notes=[];
+ if(f.preemphasis_tracks&&f.preemphasis_tracks.length)notes.push('Préaccentuation sur '+(f.preemphasis_tracks.length===t.tracks.length?'tout le disque':'les pistes '+f.preemphasis_tracks.join(', ')));
+ if(f.data_tracks)notes.push('CD enrichi : '+f.data_tracks+' piste(s) de données ignorée(s)');
+ if(f.cd_text)notes.push('CD-Text présent');
+ if(notes.length){const n=document.createElement('div');n.className='muted';n.textContent=notes.join(' · ');box.append(n);}
+}
+
+function renderDataDisc(){
+ const t=state.details;
+ const tags=t.files.map(f=>f.artist).filter(Boolean);
+ $('artist').textContent=tags.length&&tags.every(a=>a===tags[0])?tags[0]:'CD de données';
+ $('album').textContent=t.volume||'Disque de fichiers';
+ const secs=t.files.reduce((a,f)=>a+(f.duration||0),0);
+ $('meta').textContent=[t.files.length+' fichier'+(t.files.length>1?'s':'')+' audio',secs?dur(secs):null,mb(t.audio_bytes)].filter(Boolean).join(' · ');
+ show($('edition-box'),false);show($('manual'),false);show($('edit-titles'),false);
+ show($('cover'),false);show($('nocover'),true);
+ renderFormatInfo();
+ $('tracks-title').textContent='Fichiers';
+ const box=$('tracks');box.textContent='';
+ t.files.forEach((f,i)=>{
+  const row=document.createElement('div');row.className='track';
+  const n=document.createElement('span');n.className='n';n.textContent=i+1;
+  const title=document.createElement('span');title.className='t';title.textContent=f.title||f.path.split('/').pop();
+  const a=document.createElement('div');a.className='a';
+  a.textContent=[f.codec,khz(f.sample_rate),f.bits?f.bits+' bits':null,f.bitrate?f.bitrate+' kbit/s'+(f.bitrate_mode?' '+f.bitrate_mode:''):null,f.path].filter(Boolean).join(' · ');
+  title.append(a);
+  const d=document.createElement('span');d.className='d';d.textContent=f.duration?dur(f.duration):'';
+  const s=document.createElement('span');s.className='s';s.textContent=mb(f.size);
+  row.append(n,title,d,s);box.append(row);
+ });
+ const lossy=t.summary.filter(g=>!g.lossless).map(g=>g.codec);
+ $('data-rip').textContent='Les fichiers sont copiés tels quels ('+mb(t.audio_bytes)+'), sans réencodage.'
+  +(lossy.length?' Ils sont déjà compressés ('+lossy.join(', ')+') : les convertir en FLAC ou WAV prendrait plus de place sans rendre la qualité perdue.':'');
+}
+
 function renderDisc(){
+ const isData=state.details&&state.details.kind==='data';
+ show($('audio-rip'),!isData);show($('data-rip'),!!isData);
+ if(isData){renderDataDisc();renderFormatButton();return;}
+ $('tracks-title').textContent='Pistes';
+ renderFormatInfo();
  const r=selectedRelease()||{};
  const id=state.identity;
  $('artist').textContent=r.artist||'Artiste inconnu';
@@ -281,6 +363,7 @@ function renderDisc(){
 }
 
 function renderTracks(){
+ if(state.details&&state.details.kind==='data')return;
  const r=selectedRelease()||{};
  const ra=state.status&&state.status.read_ahead;
  const cached=new Set((ra&&ra.disc_id===state.discId&&ra.tracks_cached)||[]);
@@ -324,6 +407,7 @@ function fillManual(unknown){
 async function loadDisc(){
  try{
   const t=await api('./api/tracks');
+  state.details=t;
   state.tracks=t.tracks;
   state.seconds=t.tracks.reduce((a,x)=>a+x.duration_s,0);
   state.pcmBytes=t.tracks.reduce((a,x)=>a+x.sectors*2352,0);
@@ -340,34 +424,42 @@ function renderStatus(d){
  if(!d.exists){pill.className='pill warn';pill.textContent='Lecteur introuvable';}
  else if(ripping){pill.className='pill warn';pill.textContent='● Extraction en cours';}
  else if(d.disc_present){
-  const unknown=state.identity&&!state.identity.identified;
+  const isDataDisc=state.details&&state.details.kind==='data';
+  const unknown=!isDataDisc&&state.identity&&!state.identity.identified;
   pill.className='pill '+(unknown?'warn':'ok');
-  pill.textContent=d.streaming?'● Lecture en cours':(unknown?'● Disque non reconnu':'● Disque prêt');
- }else{pill.className='pill';pill.textContent='Aucun disque';}
+  pill.textContent=d.streaming?'● Lecture en cours':(isDataDisc?'● CD de données':(unknown?'● Disque non reconnu':'● Disque prêt'));
+ }else if(d.drive_status==='tray_open'){pill.className='pill';pill.textContent='Tiroir ouvert';}
+ else{pill.className='pill';pill.textContent='Aucun disque';}
  show($('empty'),!d.disc_present);show($('disc'),!!d.disc_present);
+ $('empty-title').textContent=d.drive_status==='tray_open'?'Tiroir ouvert':'Insérez un CD';
+ $('insert').disabled=!!d.disc_present;
+ if(d.read_ahead_mode&&document.activeElement!==$('ra-mode'))$('ra-mode').value=d.read_ahead_mode;
  $('eject').disabled=ripping;
  $('eject').title=ripping?'Annulez l’extraction avant d’éjecter':'';
  // Read-ahead
  const ra=d.read_ahead;
+ const isData=state.details&&state.details.kind==='data';
  if(ra&&ra.total_bytes&&ra.disc_id===d.disc_id){
   const p=Math.floor(100*ra.cached_bytes/ra.total_bytes);
-  $('ra-pct').textContent=ra.complete?'terminée':p+' %';$('ra-bar').style.width=p+'%';show($('ra'),true);
+  $('ra-pct').textContent=ra.filled_by_rip?'remplie par l’extraction · '+p+' %':(ra.complete?'terminée':p+' %');$('ra-bar').style.width=p+'%';show($('ra'),!isData);
  }else show($('ra'),false);
  // Music Assistant
  const sync=d.music_assistant_sync||{};
  $('b-ma').textContent=sync.token_set?(sync.ok===false?'Music Assistant : '+sync.message:'Visible dans Music Assistant'):'Music Assistant : mise à jour manuelle';
  $('b-ma').className='pill '+(sync.ok===false?'warn':'info');show($('b-ma'),true);
+ if(isData){$('b-ma').textContent='Pas encore lisible dans Music Assistant';$('b-ma').className='pill';}
  const st=d.settings||{},auto=d.autoplay||{};
  const pname=(state.players||[]).find(p=>p.id===st.autoplay_player);
  $('b-auto').textContent=auto.message||(st.autoplay&&pname?'Lecture auto : '+pname.name:'');
  $('b-auto').className='pill'+(auto.ok===false?' warn':'');
- show($('b-auto'),!!$('b-auto').textContent);
+ show($('b-auto'),!!$('b-auto').textContent&&!isData);
  // Rip
  const s=rip.settings||{};
  if(!state.ripInit&&s.format){state.ripInit=true;state.format=s.format;$('secure').checked=s.mode==='secure';renderFormats();}
  const r=selectedRelease()||{};
  const year=(r.date||'').slice(0,4);
- $('dest').textContent='Vers '+(s.folder||'/media/music')+'/'+(r.artist||'Artiste inconnu')+'/'+(r.title||'…')+(year?' ('+year+')':'')+(r.disc_count>1?'/CD '+r.disc_number:'');
+ if(isData)$('dest').textContent='Vers '+(s.folder||'/media/music')+'/'+($('artist').textContent!=='CD de données'?$('artist').textContent+'/':'')+'…';
+ else $('dest').textContent='Vers '+(s.folder||'/media/music')+'/'+(r.artist||'Artiste inconnu')+'/'+(r.title||'…')+(year?' ('+year+')':'')+(r.disc_count>1?'/CD '+r.disc_number:'');
  show($('rip-box'),ripping);show($('rip-cancel'),ripping);
  $('rip').disabled=!d.disc_present||ripping;
  if(ripping){$('rip-msg').textContent=rip.message+' · '+(rip.format||'').toUpperCase()+(rip.mode==='secure'?' sécurisé':' rapide');$('rip-pct').textContent=rip.percent+' %';$('rip-bar').style.width=rip.percent+'%';}
@@ -385,7 +477,7 @@ function renderStatus(d){
  $('auth').textContent=d.subsonic_password_set?'ceux des options de l’add-on.':'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
  $('diag').textContent=JSON.stringify({status:d,identity:state.identity},null,2);
  if(d.disc_present&&d.disc_id&&d.disc_id!==state.discId){
-  state.discId=d.disc_id;state.identity=null;state.editing=false;$('m-tracks').dataset.disc='';loadDisc();
+  state.discId=d.disc_id;state.identity=null;state.details=null;state.editing=false;$('m-tracks').dataset.disc='';loadDisc();
  }else if(!d.disc_present&&state.discId){state.discId=null;state.identity=null;}
  else if(d.disc_present)renderTracks();
 }
@@ -410,6 +502,8 @@ async function act(fn,doneText){
 }
 const saveSettings=()=>act(()=>api('./api/settings',{autoplay:$('auto').checked,autoplay_only_if_on:$('auto-on').checked,autoplay_player:$('player').value}));
 $('auto').onchange=saveSettings;$('auto-on').onchange=saveSettings;$('player').onchange=saveSettings;
+$('ra-mode').onchange=()=>act(()=>api('./api/settings',{read_ahead_mode:$('ra-mode').value}),'Lecture anticipée : '+$('ra-mode').selectedOptions[0].textContent+'.');
+$('insert').onclick=async()=>{$('insert').disabled=true;notice('Fermeture du tiroir…');await act(()=>api('./api/insert',{}),'Tiroir refermé : lecture du disque…');poll();};
 $('eject').onclick=async()=>{$('eject').disabled=true;await act(()=>api('./api/eject',{}),'Disque éjecté.');poll();};
 $('resync').onclick=()=>act(async()=>{const d=await api('./api/sync',{});notice('Music Assistant : '+d.message);});
 $('edition').onchange=async e=>{const d=await act(()=>api('./api/release',{id:e.target.value}),'Édition changée : Music Assistant va se mettre à jour.');if(d){state.identity=d;renderDisc();renderStatus(state.status);}};

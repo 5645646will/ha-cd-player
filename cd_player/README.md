@@ -4,17 +4,28 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.8.0 makes the inserted CD a source in Music Assistant:
+Version 0.9.0 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that
   presents the CD as one album, with titles, artist and cover art.
 - In Music Assistant you browse to that album, pick your speakers and play.
   Tracks stream as WAV, with seeking.
-- Read-ahead: as soon as a disc is inserted, the whole disc is read in one
-  continuous pass into a temporary cache (`/tmp`, up to ~700 MB, wiped on disc
-  change), and playback is served from it. If a track is wanted before the
-  reader gets there, the reader jumps to it first.
+- Read-ahead, set on the page (or in Home Assistant): **Piste en cours et
+  suivante** (default: the track being played and the next one are read into
+  a temporary cache in `/tmp`), **Tout le disque** (the whole disc in one pass
+  from insertion, up to ~700 MB, wiped on disc change) or **Désactivée**
+  (playback reads the CD directly).
+- Playback goes on during a secure rip: what the rip reads also fills the
+  cache, and the tracks being listened to are ripped first.
+- Shows the audio format of the inserted disc: PCM 16 bits / 44.1 kHz /
+  1411 kbit/s for an audio CD (with pre-emphasis and CD-Text flags).
+- **Data discs** (CD or DVD of MP3, FLAC, WAV, Ogg, AAC… files): the page
+  lists the files with codec, sample rate, bit depth and bitrate. "Extraire"
+  then copies the files as they are, without re-encoding (turning MP3s into
+  FLAC would only take more space). Data discs are not offered to Music
+  Assistant yet.
+- **Insérer** button: closes the tray (drives with a motorised tray only).
 - Disc titles and covers are saved in `/data/discs`, so a disc seen before is
   recognised instantly. The add-on page shows their size and can purge them.
 
@@ -42,9 +53,9 @@ the broker is found through the Supervisor. Turn it off with `ha_entities: false
 | Disque présent, Lecture en cours (binary sensors) | For automations. |
 | Extraction (sensor, %) and État de l'extraction | Rip progress and message. |
 | Lecture anticipée (sensor, %) | Read-ahead progress (diagnostic). |
-| Éjecter, Extraire le CD, Annuler l'extraction, Mettre à jour Music Assistant (buttons) | Same as on the page. |
+| Insérer, Éjecter, Extraire le CD, Annuler l'extraction, Mettre à jour Music Assistant (buttons) | Same as on the page. |
 | Lecture automatique, Lecture auto seulement si allumé (switches), Lecteur par défaut (select) | Automatic playback settings, shared with the page. |
-| Format d'extraction (select), Extraction sécurisée (switch) | Used by the Extraire button, and preselected on the page. |
+| Format d'extraction, Mode de lecture anticipée (selects), Extraction sécurisée (switch) | Used by the Extraire button, and preselected on the page. |
 
 "Lecture en cours" is on while Music Assistant is reading a track from the add-on.
 
@@ -105,7 +116,7 @@ Files go to `<rip_folder>/<artist>/<album> (<year>)/NN - <title>.<ext>` (with a
 | `subsonic_password` | Password Music Assistant must use. Empty = no password. |
 | `music_assistant_token` | Music Assistant long-lived token, used to start a sync when the disc changes. |
 | `music_assistant_url` | Music Assistant address. Empty = `http://172.30.32.1:8095` (same host). |
-| `read_ahead` | Read the whole disc into a temporary cache at insertion (default `true`). |
+| `read_ahead` | Starting value of the read-ahead setting: `true` = played track and the next one, `false` = off. Then change it on the page (default `true`). |
 | `rip_format` | `flac`, `mp3`, `opus` or `wav` (default `flac`). |
 | `rip_mode` | `secure` or `fast` (default `secure`). |
 | `rip_folder` | Destination inside `/media` (default `/media/music`). |

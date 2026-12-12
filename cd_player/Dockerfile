@@ -21,7 +21,7 @@ RUN apt-get update \
        opus-tools \
        eject \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir paho-mqtt==2.1.0
+    && pip install --no-cache-dir paho-mqtt==2.1.0 pycdlib==1.23.0 mutagen==1.48.1
 
 WORKDIR /app
 COPY app/ /app/
