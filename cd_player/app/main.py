@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -444,7 +444,15 @@ def read_disc_toc():
 def read_data_disc():
     print("[CD Player] Data disc: reading its files.", flush=True)
     disc = datadisc.read_data_disc(DEVICE)
-    print(f"[CD Player] Data disc: {len(disc['audio_files'])} audio file(s).", flush=True)
+    fs = disc.get("filesystem") or {}
+    print(f"[CD Player] Data disc: {len(disc['audio_files'])} audio file(s) among "
+          f"{disc['file_count']} file(s) (names: {fs.get('names')}, "
+          f"session start: {fs.get('session_start')}).", flush=True)
+    if not disc["audio_files"]:
+        sample = ", ".join(fs.get("first_files") or []) or "none"
+        print(f"[CD Player] Data disc: first files: {sample}", flush=True)
+    for problem in fs.get("problems") or []:
+        print(f"[CD Player] Data disc: skipped {problem}", flush=True)
     return disc
 
 
@@ -1330,7 +1338,7 @@ def data_cover(disc, item_id):
     cover = None
     if image and image["size"] < 10 * 1024 * 1024:
         try:
-            with datadisc.DiscFiles(DEVICE) as files, files.open(image["iso_path"]) as source:
+            with datadisc.DiscFiles(DEVICE) as files, files.open(image["iso_path"], image.get("facade")) as source:
                 data = source.read()
             cover = ("image/png" if image["ext"] == ".png" else "image/jpeg", data)
         except Exception as exc:  # noqa: BLE001 - no cover then
@@ -1531,7 +1539,7 @@ class SubsonicHandler(BaseHTTPRequestHandler):
             return
         _streams_changed(+1)
         try:
-            with datadisc.DiscFiles(DEVICE) as files, files.open(item["iso_path"]) as source:
+            with datadisc.DiscFiles(DEVICE) as files, files.open(item["iso_path"], item.get("facade")) as source:
                 source.seek(start)
                 remaining = end - start + 1
                 while remaining > 0:

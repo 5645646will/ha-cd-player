@@ -102,5 +102,82 @@ class DataDiscTests(unittest.TestCase):
         self.assertEqual(payload["artists"]["index"][0]["artist"][0]["name"], "Artiste")
 
 
+@unittest.skipUnless(pycdlib and shutil.which("ffmpeg"), "pycdlib/mutagen/ffmpeg missing")
+class BurnerQuirksTests(unittest.TestCase):
+    """Layouts written by real burning software."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.mp3 = os.path.join(self.folder, "a.mp3")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=f=440:d=1", "-b:a", "128k", self.mp3], check=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.folder, True)
+
+    def write(self, iso):
+        path = os.path.join(self.folder, "disc.iso")
+        iso.write(path)
+        iso.close()
+        return path
+
+    def test_joliet_names_with_version_suffix(self):
+        # Windows and Nero write Joliet names ending in ';1'.
+        iso = pycdlib.PyCdlib()
+        iso.new(joliet=3)
+        iso.add_file(self.mp3, "/A.MP3;1", joliet_path="/01 Titre.mp3;1")
+        iso.add_file(self.mp3, "/B.MP3;1", joliet_path="/02 Autre.MP3;1")
+        disc = datadisc.read_data_disc(self.write(iso))
+        self.assertEqual([f["path"] for f in disc["audio_files"]],
+                         ["01 Titre.mp3", "02 Autre.MP3"])
+        self.assertEqual(disc["audio_files"][0]["codec"], "MP3")
+        self.assertEqual(disc["audio_files"][0]["bitrate"], 128)
+
+    def test_name_tree_with_the_most_audio_files_wins(self):
+        # The Joliet tree only shows a text file; the music is in ISO 9660 names.
+        iso = pycdlib.PyCdlib()
+        iso.new(joliet=3)
+        iso.add_fp(__import__("io").BytesIO(b"hi"), 2, "/README.TXT;1",
+                   joliet_path="/readme.txt")
+        iso.add_file(self.mp3, "/TRACK01.MP3;1")
+        iso.add_file(self.mp3, "/TRACK02.MP3;1")
+        path = self.write(iso)
+        disc = datadisc.read_data_disc(path)
+        self.assertEqual(disc["filesystem"]["names"], "iso")
+        self.assertEqual([f["path"] for f in disc["audio_files"]],
+                         ["TRACK01.MP3", "TRACK02.MP3"])
+        with datadisc.DiscFiles(path) as files:
+            item = disc["audio_files"][0]
+            with files.open(item["iso_path"], item["facade"]) as source:
+                with open(self.mp3, "rb") as original:
+                    self.assertEqual(source.read(), original.read())
+
+    def test_last_session_of_a_multisession_disc(self):
+        iso = pycdlib.PyCdlib()
+        iso.new(joliet=3)
+        iso.add_file(self.mp3, "/A.MP3;1", joliet_path="/Session 2.mp3")
+        image = bytearray(open(self.write(iso), "rb").read())
+        sector = datadisc.SECTOR
+        # Move the volume descriptors to a "second session" at the end and
+        # blank them at sector 16: extents stay absolute, as on a real disc.
+        session = len(image) // sector + 4
+        descriptors = bytes(image[16 * sector:20 * sector])
+        image[16 * sector:20 * sector] = bytes(4 * sector)
+        image += bytes(session * sector - len(image)) + bytes(16 * sector) + descriptors
+        image += bytes(64 * sector)
+        path = os.path.join(self.folder, "multi.iso")
+        with open(path, "wb") as out:
+            out.write(image)
+        original = datadisc.last_session_start
+        datadisc.last_session_start = lambda handle: session
+        try:
+            disc = datadisc.read_data_disc(path)
+        finally:
+            datadisc.last_session_start = original
+        self.assertEqual(disc["filesystem"]["session_start"], session)
+        self.assertEqual([f["path"] for f in disc["audio_files"]], ["Session 2.mp3"])
+        self.assertEqual(disc["audio_files"][0]["codec"], "MP3")
+
+
 if __name__ == "__main__":
     unittest.main()
