@@ -69,6 +69,23 @@ class DataDiscTests(unittest.TestCase):
         self.assertEqual(datadisc.album_folder(disc), ("Artiste", "Album"))
         self.assertEqual(disc, dict(disc, disc_id=datadisc.read_data_disc(self.iso)["disc_id"]))
 
+    def test_list_first_then_analyse(self):
+        disc = datadisc.read_data_disc(self.iso, analyse=False)
+        self.assertEqual(len(disc["audio_files"]), 2)
+        self.assertNotIn("sample_rate", disc["audio_files"][0])
+        self.assertEqual(disc["analysis"]["done"], 0)
+        self.assertTrue(datadisc.analyse(self.iso, disc))
+        self.assertEqual(disc["audio_files"][1]["sample_rate"], 48000)
+        self.assertEqual(disc["analysis"], {"done": 2, "total": 2, "running": False})
+        self.assertEqual([g["codec"] for g in disc["summary"]], ["MP3", "FLAC"])
+        # Saved info makes the next insertion instant.
+        known = datadisc.known_info(disc)
+        again = datadisc.read_data_disc(self.iso, analyse=False)
+        self.assertTrue(datadisc.apply_known(again, known))
+        self.assertEqual(again["audio_files"], disc["audio_files"])
+        self.assertFalse(datadisc.apply_known(
+            datadisc.read_data_disc(self.iso, analyse=False), {}))
+
     def test_copy_keeps_files_as_they_are(self):
         disc = datadisc.read_data_disc(self.iso)
         rp = ripper.Ripper(self.iso)

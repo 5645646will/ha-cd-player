@@ -25,6 +25,10 @@ h3{margin:0;font-size:16px}
 button,select,input{font:inherit;color:var(--text)}
 button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:var(--card);cursor:pointer}
 button:hover:not(:disabled){border-color:#4b5563}
+.remote-buttons{display:flex;gap:8px}
+.remote-buttons button{flex:1;padding:0;display:inline-flex;align-items:center;justify-content:center}
+.remote-buttons button.on{color:var(--ok);border-color:#2f5f3f}
+input[type=range]{width:100%;accent-color:var(--accent)}
 a.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:var(--card);color:var(--text);text-decoration:none;box-sizing:border-box}
 a.btn:hover{border-color:#4b5563}
 button:disabled{opacity:.5;cursor:not-allowed}
@@ -155,6 +159,33 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
    <section class="card tracks"><h3 id="tracks-title">Pistes</h3><div id="tracks"></div></section>
   </div>
   <div class="side">
+   <section class="card stack" id="remote">
+    <h3>Télécommande</h3>
+    <div class="field">
+     <label for="r-player">Lecteur Music Assistant</label>
+     <select id="r-player"><option value="">Chargement…</option></select>
+    </div>
+    <div class="stack" style="gap:4px">
+     <div id="r-title" style="font-weight:600">—</div>
+     <div id="r-sub" class="small muted"></div>
+     <div class="bar" style="margin-top:6px"><div id="r-bar"></div></div>
+     <div class="small muted" style="display:flex;justify-content:space-between"><span id="r-pos">0:00</span><span id="r-dur"></span></div>
+    </div>
+    <div class="remote-buttons" role="group" aria-label="Commandes de lecture">
+     <button id="r-prev" data-act="previous" aria-label="Piste précédente"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg></button>
+     <button id="r-pp" data-act="play_pause" class="primary" aria-label="Lecture ou pause"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7z"/></svg></button>
+     <button id="r-stop" data-act="stop" aria-label="Arrêt"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg></button>
+     <button id="r-next" data-act="next" aria-label="Piste suivante"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg></button>
+     <button id="r-power" aria-label="Allumer ou éteindre le lecteur"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v9"/><path d="M6.3 7.5a8 8 0 1 0 11.4 0"/></svg></button>
+    </div>
+    <div class="field">
+     <label for="r-vol">Volume <span id="r-vol-val" class="muted"></span></label>
+     <input type="range" id="r-vol" min="0" max="100" step="1">
+    </div>
+    <button id="r-disc">Lire ce disque sur ce lecteur</button>
+    <div id="r-hint" class="small muted"></div>
+   </section>
+
    <section class="card stack">
     <h3>Extraire le CD</h3>
     <div id="audio-rip" class="stack">
@@ -227,7 +258,7 @@ const api=async(path,body)=>{
  if(!r.ok)throw new Error(d.message||d.error||('HTTP '+r.status));
  return d;
 };
-const mb=b=>b>=1e9?(b/1e9).toFixed(1).replace('.',',')+' Go':(b<1e7?(b/1e6).toFixed(1).replace('.',','):Math.round(b/1e6))+' Mo';
+const mb=b=>b<1e6?(b?Math.max(1,Math.round(b/1e3)):0)+' Ko':b>=1e9?(b/1e9).toFixed(1).replace('.',',')+' Go':(b<1e7?(b/1e6).toFixed(1).replace('.',','):Math.round(b/1e6))+' Mo';
 const dur=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),r=String(s%60).padStart(2,'0');return h?h+':'+String(m).padStart(2,'0')+':'+r:m+':'+r;};
 function notice(text){const n=$('notice');n.textContent=text||'';show(n,!!text);}
 
@@ -298,7 +329,10 @@ function renderFormatInfo(){
   for(const g of t.summary){const row=document.createElement('div');row.className='badges';
    row.append(chip(g.lossless?'sans perte':'avec perte',g.lossless?'ok':'warn'));
    const span=document.createElement('span');span.textContent=fmtLine(g);row.append(span);box.append(row);}
-  if(!t.summary.length)box.textContent='Aucun fichier audio sur ce disque.';
+  const an=t.analysis||{};
+  if(an.running){const n=document.createElement('div');n.className='muted';n.id='analysis';
+   n.textContent='Analyse des fichiers (format, tags)… '+(an.done||0)+' / '+an.total;box.append(n);}
+  else if(!t.summary.length)box.textContent='Aucun fichier audio sur ce disque.';
   return;
  }
  const f=t.format||{};const row=document.createElement('div');row.className='badges';
@@ -456,6 +490,11 @@ async function loadDisc(){
 
 function renderStatus(d){
  state.status=d;
+ const an=d.analysis,det=state.details;
+ if(det&&det.kind==='data'&&det.analysis&&det.analysis.running&&d.disc_id===state.discId){
+  if(an&&!an.running)loadDisc();
+  else if(an&&$('analysis'))$('analysis').textContent='Analyse des fichiers (format, tags)… '+an.done+' / '+an.total;
+ }
  const rip=d.rip||{},ripping=rip.state==='running';
  const pill=$('pill');
  if(!d.exists){pill.className='pill warn';pill.textContent='Lecteur introuvable';}
@@ -525,7 +564,17 @@ function renderStatus(d){
  else if(d.disc_present)renderTracks();
 }
 
-async function poll(){try{renderStatus(await api('./api/status'));}catch(e){$('pill').className='pill warn';$('pill').textContent='Add-on injoignable';}}
+let fastUntil=0,polling=false;
+async function poll(){
+ if(polling)return;polling=true;
+ try{const d=await api('./api/status');renderStatus(d);
+  // A disc being read: check again every second, so it shows up at once.
+  if(d.reading||(d.disc_present&&!d.disc_id)||d.drive_status==='tray_open'||(d.analysis&&d.analysis.running))fastUntil=Date.now()+3000;
+ }catch(e){$('pill').className='pill warn';$('pill').textContent='Add-on injoignable';}
+ finally{polling=false;}
+}
+let lastPoll=0;
+setInterval(()=>{const now=Date.now();if(now-lastPoll>=(now<fastUntil?1000:4000)){lastPoll=now;poll();}},500);
 
 async function loadPlayers(){
  const sel=$('player');
@@ -535,9 +584,10 @@ async function loadPlayers(){
   const none=document.createElement('option');none.value='';none.textContent=d.players.length?'Choisir un lecteur':'Aucun lecteur disponible';sel.append(none);
   for(const p of d.players){const o=document.createElement('option');o.value=p.id;o.textContent=p.name+(p.available?'':' (indisponible)');sel.append(o);}
   const st=state.status&&state.status.settings;if(st)sel.value=st.autoplay_player||'';
+  fillRemotePlayers(d.players);
   if(d.error)$('auto-hint').textContent=d.error;
   if(state.status)renderStatus(state.status);
- }catch(e){sel.textContent='';const o=document.createElement('option');o.textContent='Music Assistant injoignable';sel.append(o);}
+ }catch(e){sel.textContent='';const o=document.createElement('option');o.textContent='Music Assistant injoignable';sel.append(o);remote={error:'Music Assistant injoignable.'};renderRemote();}
 }
 
 async function act(fn,doneText){
@@ -546,7 +596,7 @@ async function act(fn,doneText){
 const saveSettings=()=>act(()=>api('./api/settings',{autoplay:$('auto').checked,autoplay_only_if_on:$('auto-on').checked,autoplay_player:$('player').value}));
 $('auto').onchange=saveSettings;$('auto-on').onchange=saveSettings;$('player').onchange=saveSettings;
 $('ra-mode').onchange=()=>act(()=>api('./api/settings',{read_ahead_mode:$('ra-mode').value}),'Lecture anticipée : '+$('ra-mode').selectedOptions[0].textContent+'.');
-$('insert').onclick=async()=>{$('insert').disabled=true;notice('Fermeture du tiroir…');await act(()=>api('./api/insert',{}),'Tiroir refermé : lecture du disque…');poll();};
+$('insert').onclick=async()=>{$('insert').disabled=true;notice('Fermeture du tiroir…');await act(()=>api('./api/insert',{}),'Tiroir refermé : lecture du disque…');fastUntil=Date.now()+20000;poll();};
 $('eject').onclick=async()=>{$('eject').disabled=true;await act(()=>api('./api/eject',{}),'Disque éjecté.');poll();};
 $('resync').onclick=()=>act(async()=>{const d=await api('./api/sync',{});notice('Music Assistant : '+d.message);});
 $('edition').onchange=async e=>{const d=await act(()=>api('./api/release',{id:e.target.value}),'Édition changée : Music Assistant va se mettre à jour.');if(d){state.identity=d;renderDisc();renderStatus(state.status);}};
@@ -562,7 +612,68 @@ $('rip').onclick=()=>act(async()=>{const d=await api('./api/rip',{format:state.f
 $('secure').onchange=()=>api('./api/settings',{rip_secure:$('secure').checked}).catch(()=>{});
 $('rip-cancel').onclick=()=>act(()=>api('./api/rip/cancel',{}));
 $('purge').onclick=()=>act(async()=>{const d=await api('./api/store/purge',{});$('store').textContent=d.discs+' disque(s) · '+mb(d.bytes);},'Disques mémorisés effacés.');
-renderFormats();poll();loadPlayers();setInterval(poll,4000);
+
+// Remote: Music Assistant player controls.
+const ICON_PLAY='<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7z"/></svg>';
+const ICON_PAUSE='<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>';
+let remote=null,remoteAt=0;
+function store(key,value){try{if(value===undefined)return localStorage.getItem(key);localStorage.setItem(key,value);}catch(e){return null;}}
+function remotePlayer(){return $('r-player').value;}
+function fillRemotePlayers(players){
+ const sel=$('r-player'),keep=sel.value||store('cdp-remote')||(state.status&&state.status.settings&&state.status.settings.autoplay_player)||'';
+ sel.textContent='';
+ if(!players.length){const o=document.createElement('option');o.value='';o.textContent='Aucun lecteur disponible';sel.append(o);}
+ for(const p of players){const o=document.createElement('option');o.value=p.id;o.textContent=p.name+(p.available?'':' (indisponible)');sel.append(o);}
+ const playing=players.find(p=>p.state==='playing');
+ sel.value=players.some(p=>p.id===keep)?keep:(playing?playing.id:(players[0]?players[0].id:''));
+ pollRemote();
+}
+function renderRemote(){
+ const r=remote,has=!!(r&&!r.error);
+ for(const id of ['r-prev','r-pp','r-stop','r-next','r-power','r-vol','r-disc'])$(id).disabled=!has;
+ if(!has){$('r-title').textContent='—';$('r-sub').textContent='';$('r-hint').textContent=r&&r.error?r.error:'';$('r-bar').style.width='0';$('r-pos').textContent='';$('r-dur').textContent='';return;}
+ const playing=r.state==='playing';
+ $('r-pp').innerHTML=playing?ICON_PAUSE:ICON_PLAY;
+ $('r-pp').setAttribute('aria-label',playing?'Pause':'Lecture');
+ $('r-title').textContent=r.title||(r.state==='idle'?'Rien en lecture':'—');
+ $('r-sub').textContent=[r.artist,r.album,{playing:'En lecture',paused:'En pause',idle:'À l’arrêt'}[r.state]||r.state].filter(Boolean).join(' · ');
+ const p=r.player,pw=p.powered;
+ $('r-power').classList.toggle('on',pw===true);
+ $('r-power').setAttribute('aria-label',pw?'Éteindre '+p.name:'Allumer '+p.name);
+ $('r-power').title=pw===true?'Allumé':pw===false?'Éteint':'État inconnu';
+ $('r-power').disabled=p.power_control==='none';
+ if(document.activeElement!==$('r-vol')&&p.volume!=null){$('r-vol').value=p.volume;$('r-vol-val').textContent=p.volume+' %';}
+ $('r-vol').disabled=p.volume==null;
+ $('r-disc').disabled=!state.discId;
+ $('r-hint').textContent=p.available?'':p.name+' est indisponible.';
+ tickRemote();
+}
+function tickRemote(){
+ const r=remote;if(!r||r.error)return;
+ let pos=r.elapsed||0;if(r.state==='playing')pos+=(Date.now()-remoteAt)/1000;
+ const d=r.duration||0;if(d)pos=Math.min(pos,d);
+ $('r-pos').textContent=r.title?dur(pos):'';$('r-dur').textContent=d?dur(d):'';
+ $('r-bar').style.width=d?(100*pos/d).toFixed(1)+'%':'0';
+}
+async function pollRemote(){
+ const pid=remotePlayer();
+ if(!pid){remote=null;renderRemote();return;}
+ try{remote=await api('./api/playback?player='+encodeURIComponent(pid));remoteAt=Date.now();}catch(e){remote={error:e.message};}
+ renderRemote();
+}
+async function remoteAct(action,value){
+ const pid=remotePlayer();if(!pid)return;
+ const d=await act(()=>api('./api/playback',{player:pid,action,value}));
+ if(d&&!d.error){remote=d;remoteAt=Date.now();renderRemote();}
+}
+$('r-player').onchange=()=>{store('cdp-remote',remotePlayer());pollRemote();};
+for(const id of ['r-prev','r-pp','r-stop','r-next'])$(id).onclick=()=>remoteAct($(id).dataset.act);
+$('r-power').onclick=()=>remoteAct('power',!(remote&&remote.player&&remote.player.powered));
+$('r-vol').oninput=()=>{$('r-vol-val').textContent=$('r-vol').value+' %';};
+$('r-vol').onchange=()=>remoteAct('volume',Number($('r-vol').value));
+$('r-disc').onclick=()=>remoteAct('play_disc');
+setInterval(pollRemote,3000);setInterval(tickRemote,1000);
+renderFormats();loadPlayers();
 </script>
 </body>
 </html>

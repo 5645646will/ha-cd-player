@@ -44,6 +44,24 @@ def save_identity(disc_id, identity):
         os.replace(tmp, path)
 
 
+def load_files(disc_id):
+    """Header info of a data disc's audio files, {path: info}, or None."""
+    try:
+        with open(_path(disc_id, "files.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def save_files(disc_id, files):
+    path = _path(disc_id, "files.json")
+    with _lock:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as handle:
+            json.dump(files, handle, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+
+
 def load_cover(disc_id):
     """(content_type, bytes) or None."""
     for name, content_type in (("cover.jpg", "image/jpeg"), ("cover.png", "image/png")):

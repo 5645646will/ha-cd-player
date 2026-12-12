@@ -129,6 +129,46 @@ class MusicAssistantLinkTest(unittest.TestCase):
         self.assertEqual(self.link({}), "/d5369777_music_assistant")
 
 
+class RemoteTest(unittest.TestCase):
+    def setUp(self):
+        import musicassistant
+        self.ma = musicassistant
+        self.sent = []
+        self.client = musicassistant.MusicAssistant("http://x", "t")
+        self.client.command = lambda command, **args: (
+            self.sent.append((command, args)) or
+            ({"queue_id": "grp", "state": "playing"}
+             if command == "player_queues/get_active_queue" else None))
+
+    def test_queue_commands_go_to_the_active_queue(self):
+        self.client.control("salon", "next")
+        self.assertEqual(self.sent[-1], ("player_queues/next", {"queue_id": "grp"}))
+
+    def test_volume_and_power(self):
+        self.client.control("salon", "volume", 150)
+        self.assertEqual(self.sent[-1], ("players/cmd/volume_set",
+                                         {"player_id": "salon", "volume_level": 100}))
+        self.client.control("salon", "power", False)
+        self.assertEqual(self.sent[-1], ("players/cmd/power",
+                                         {"player_id": "salon", "powered": False}))
+        with self.assertRaises(ValueError):
+            self.client.control("salon", "rm -rf")
+
+    def test_now_playing(self):
+        player = {"id": "salon", "name": "Salon", "available": True, "powered": True,
+                  "volume": 30}
+        queue = {"state": "paused", "elapsed_time": 12.5, "current_item": {
+            "name": "Daft Punk - One More Time", "duration": 320,
+            "media_item": {"name": "One More Time", "artists": [{"name": "Daft Punk"}],
+                           "album": {"name": "Discovery"}}}}
+        now = self.ma.now_playing(player, queue)
+        self.assertEqual((now["title"], now["artist"], now["album"], now["state"]),
+                         ("One More Time", "Daft Punk", "Discovery", "paused"))
+        self.assertEqual((now["duration"], now["elapsed"], now["player"]["volume"]),
+                         (320, 12.5, 30))
+        self.assertIsNone(self.ma.now_playing(player, None)["title"])
+
+
 class AutoplayTest(unittest.TestCase):
     def setUp(self):
         self.saved = (main.music_assistant_client, dict(main.SETTINGS))
