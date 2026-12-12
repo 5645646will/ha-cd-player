@@ -94,24 +94,34 @@ class MusicAssistant:
         result.sort(key=lambda p: p["name"].lower())
         return result
 
-    def play_album(self, player_id, album_item_ids, start_track=None):
+    def play_album(self, player_id, album_item_ids):
         """Play the disc's album(s) (Subsonic ids) on a player.
 
         The provider URI works before the library sync has copied the album.
         """
         if isinstance(album_item_ids, str):
             album_item_ids = [album_item_ids]
+        uris = [f"{self._instance()}://album/{item}" for item in album_item_ids]
+        self.command("player_queues/play_media", queue_id=player_id,
+                     media=uris if len(uris) > 1 else uris[0], option="replace")
+        return uris
+
+    def play_tracks(self, player_id, track_ids):
+        """Play tracks (Subsonic ids), in order, replacing the queue.
+
+        Not an album with start_item: MA resolves a provider album to its
+        library copy, whose track ids differ, and then plays nothing.
+        """
+        uris = [f"{self._instance()}://track/{item}" for item in track_ids]
+        self.command("player_queues/play_media", queue_id=player_id, media=uris,
+                     option="replace")
+        return uris
+
+    def _instance(self):
         instances = self.subsonic_instances()
         if not instances:
             raise RuntimeError("Aucun provider Open Subsonic trouvé dans Music Assistant.")
-        uris = [f"{instances[0]}://album/{item}" for item in album_item_ids]
-        args = {}
-        if start_track:
-            args["start_item"] = f"{instances[0]}://track/{start_track}"
-        self.command("player_queues/play_media", queue_id=player_id,
-                     media=uris if len(uris) > 1 else uris[0], option="replace", **args)
-        return uris
-
+        return instances[0]
 
     def queue(self, player_id):
         """The queue playing on a player (its own, or a group's it follows)."""
