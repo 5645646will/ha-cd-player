@@ -25,6 +25,8 @@ h3{margin:0;font-size:16px}
 button,select,input{font:inherit;color:var(--text)}
 button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:var(--card);cursor:pointer}
 button:hover:not(:disabled){border-color:#4b5563}
+a.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line2);background:var(--card);color:var(--text);text-decoration:none;box-sizing:border-box}
+a.btn:hover{border-color:#4b5563}
 button:disabled{opacity:.5;cursor:not-allowed}
 button.primary{background:var(--accent);border-color:var(--accent);color:#0f1419;font-weight:600}
 button.light{background:var(--text);border-color:var(--text);color:#0f1419;font-weight:600;display:flex;align-items:center;gap:8px}
@@ -47,6 +49,11 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent)}
 .track .d{color:var(--muted);font-variant-numeric:tabular-nums}
 .track .s{width:74px;text-align:right;font-size:12px;color:#8b949e}
 .track .s.now{color:var(--accent)}
+.folder{display:flex;align-items:center;gap:14px;width:100%;padding:12px 20px;border:0;border-top:1px solid #30363d;background:#1c2128;color:inherit;font:inherit;font-weight:600;text-align:left;cursor:pointer}
+.folder:hover{background:#22272e}
+.folder .arrow{width:24px;text-align:right;color:var(--muted)}
+.folder .t{flex:1;min-width:0}
+.folder .a{font-size:13px;color:var(--muted);font-weight:400}
 .formats{display:flex;flex-direction:column;gap:8px}
 .fmt{display:flex;align-items:center;gap:12px;text-align:left;min-height:56px;padding:8px 12px;width:100%}
 .fmt[aria-pressed=true]{border-color:var(--accent);background:#2a2110}
@@ -80,6 +87,7 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
   <span id="pill" class="pill">Chargement…</span>
  </div>
  <div style="display:flex;gap:8px;flex-wrap:wrap">
+  <a id="ma-link" class="btn" href="/hassio/ingress/d5369777_music_assistant" target="_top">Ouvrir Music Assistant</a>
   <button id="resync">Mettre à jour Music Assistant</button>
   <button id="insert"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="vertical-align:-3px;margin-right:6px"><path d="M5 9l7 8 7-8z"/><path d="M5 5h14"/></svg>Insérer</button>
   <button id="eject" class="light"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 15l7-8 7 8z"/><path d="M5 19h14"/></svg>Éjecter</button>
@@ -319,16 +327,43 @@ function renderDataDisc(){
  renderFormatInfo();
  $('tracks-title').textContent='Fichiers';
  const box=$('tracks');box.textContent='';
- t.files.forEach((f,i)=>{
-  const row=document.createElement('div');row.className='track';
-  const n=document.createElement('span');n.className='n';n.textContent=i+1;
-  const title=document.createElement('span');title.className='t';title.textContent=f.title||f.path.split('/').pop();
-  const a=document.createElement('div');a.className='a';
-  a.textContent=[f.codec,khz(f.sample_rate),f.bits?f.bits+' bits':null,f.bitrate?f.bitrate+' kbit/s'+(f.bitrate_mode?' '+f.bitrate_mode:''):null,f.path].filter(Boolean).join(' · ');
-  title.append(a);
-  const d=document.createElement('span');d.className='d';d.textContent=f.duration?dur(f.duration):'';
-  const s=document.createElement('span');s.className='s';s.textContent=mb(f.size);
-  row.append(n,title,d,s);box.append(row);
+ const groups=[];
+ t.files.forEach(f=>{
+  const cut=f.path.lastIndexOf('/'),dir=cut>0?f.path.slice(0,cut):'';
+  let g=groups[groups.length-1];
+  if(!g||g.dir!==dir){g={dir,files:[]};groups.push(g);}
+  g.files.push(f);
+ });
+ const grouped=groups.length>1||(groups.length===1&&groups[0].dir!=='');
+ groups.forEach(g=>{
+  let list=box;
+  if(grouped){
+   const same=k=>{const v=g.files.map(f=>f[k]).filter(Boolean);return v.length===g.files.length&&v.every(x=>x===v[0])?v[0]:null;};
+   const head=document.createElement('button');head.type='button';head.className='folder';
+   const name=document.createElement('span');name.className='t';
+   name.textContent=(same('album')?(same('artist')?same('artist')+' – ':'')+same('album'):g.dir.split('/').pop()||'Racine du disque');
+   const sub=document.createElement('div');sub.className='a';
+   const secs=g.files.reduce((a,f)=>a+(f.duration||0),0),size=g.files.reduce((a,f)=>a+(f.size||0),0);
+   sub.textContent=[g.dir||'/',g.files.length+' fichier'+(g.files.length>1?'s':''),secs?dur(secs):null,mb(size)].filter(Boolean).join(' · ');
+   name.append(sub);
+   const arrow=document.createElement('span');arrow.className='arrow';arrow.textContent='▾';
+   head.append(arrow,name);box.append(head);
+   list=document.createElement('div');box.append(list);
+   const key=state.discId+'|'+g.dir,closed=(state.closedFolders=state.closedFolders||{});
+   const apply=()=>{show(list,!closed[key]);arrow.textContent=closed[key]?'▸':'▾';head.setAttribute('aria-expanded',!closed[key]);};
+   head.onclick=()=>{closed[key]=!closed[key];apply();};apply();
+  }
+  g.files.forEach((f,i)=>{
+   const row=document.createElement('div');row.className='track';
+   const n=document.createElement('span');n.className='n';n.textContent=i+1;
+   const title=document.createElement('span');title.className='t';title.textContent=f.title||f.path.split('/').pop();
+   const a=document.createElement('div');a.className='a';
+   a.textContent=[f.codec,khz(f.sample_rate),f.bits?f.bits+' bits':null,f.bitrate?f.bitrate+' kbit/s'+(f.bitrate_mode?' '+f.bitrate_mode:''):null,grouped?f.path.split('/').pop():f.path].filter(Boolean).join(' · ');
+   title.append(a);
+   const d=document.createElement('span');d.className='d';d.textContent=f.duration?dur(f.duration):'';
+   const s=document.createElement('span');s.className='s';s.textContent=mb(f.size);
+   row.append(n,title,d,s);list.append(row);
+  });
  });
  const lossy=t.summary.filter(g=>!g.lossless).map(g=>g.codec);
  $('data-rip').textContent='Les fichiers sont copiés tels quels ('+mb(t.audio_bytes)+'), sans réencodage.'
@@ -478,6 +513,7 @@ function renderStatus(d){
  const ha=d.ha_entities||{};
  $('ha').textContent=ha.enabled?(ha.connected?'appareil « Lecteur CD » connecté via MQTT.':(ha.error||'connexion au broker MQTT en cours…')):'désactivées (option ha_entities, ou add-on Mosquitto broker absent).';
  $('port').textContent=d.subsonic_port;
+ if(d.music_assistant_link)$('ma-link').setAttribute('href',d.music_assistant_link);
  $('auth').textContent=d.subsonic_password_set?'ceux des options de l’add-on.':'n’importe lesquels, mais les deux champs doivent être remplis (par exemple ma / ma).';
  $('diag').textContent=JSON.stringify({status:d,identity:state.identity},null,2);
  if(d.disc_present&&d.disc_id&&d.disc_id!==state.discId){

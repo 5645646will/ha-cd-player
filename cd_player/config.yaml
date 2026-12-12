@@ -1,5 +1,5 @@
 name: "CD Audio Player"
-version: "0.10.1"
+version: "0.10.2"
 slug: "cd_player"
 description: "USB audio CD playback and FLAC ripping for Home Assistant"
 url: "https://github.com/5645646will/ha-cd-player"

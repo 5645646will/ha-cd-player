@@ -130,7 +130,15 @@ class AutoplayTest(unittest.TestCase):
                          [("salon", ["al-disc-two"])])
 
     def test_player_without_power_control_counts_as_on(self):
-        self.assertTrue(self.run_with({"available": True, "powered": None}))
+        self.assertTrue(self.run_with({"available": True, "powered": None,
+                                       "power_control": "none"}))
+
+    def test_unknown_power_counts_as_off(self):
+        # An amplifier MA can switch on (smart plug, HA entity) whose power
+        # state MA does not know: playing would wake it up.
+        self.assertEqual(self.run_with({"available": True, "powered": None,
+                                        "power_control": "switch.ampli"}), [])
+        self.assertEqual(self.run_with({"available": True, "powered": None}), [])
 
     def test_skipped_when_off(self):
         self.assertEqual(self.run_with({"available": True, "powered": False}), [])
