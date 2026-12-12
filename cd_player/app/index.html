@@ -53,6 +53,9 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent)}
 .track .d{color:var(--muted);font-variant-numeric:tabular-nums}
 .track .s{width:74px;text-align:right;font-size:12px;color:#8b949e}
 .track .s.now{color:var(--accent)}
+.track.playable{cursor:pointer}
+.track.playable:hover,.track.playable:focus-visible{background:#1c2128;outline:none}
+.track.playable:hover .n,.track.playable:focus-visible .n{color:var(--accent)}
 .folder{display:flex;align-items:center;gap:14px;width:100%;padding:12px 20px;border:0;border-top:1px solid #30363d;background:#1c2128;color:inherit;font:inherit;font-weight:600;text-align:left;cursor:pointer}
 .folder:hover{background:#22272e}
 .folder .arrow{width:24px;text-align:right;color:var(--muted)}
@@ -99,6 +102,8 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
 </header>
 <p id="notice" class="small muted hidden" role="status"></p>
 
+<div class="row">
+ <div class="main-col">
 <section id="empty" class="card empty">
  <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2.5"/></svg>
  <h2 style="margin-top:12px" id="empty-title">Insérez un CD</h2>
@@ -154,10 +159,9 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
   </div>
  </section>
 
- <div class="row">
-  <div class="main-col">
-   <section class="card tracks"><h3 id="tracks-title">Pistes</h3><div id="tracks"></div></section>
-  </div>
+ <section class="card tracks"><h3 id="tracks-title">Pistes</h3><div id="tracks"></div></section>
+</div>
+ </div>
   <div class="side">
    <section class="card stack" id="remote">
     <h3>Télécommande</h3>
@@ -186,7 +190,7 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
     <div id="r-hint" class="small muted"></div>
    </section>
 
-   <section class="card stack">
+   <section class="card stack hidden" id="rip-card">
     <h3>Extraire le CD</h3>
     <div id="audio-rip" class="stack">
     <div class="small muted" id="fmt-hint">Format</div>
@@ -232,7 +236,6 @@ code{background:var(--bg);padding:1px 5px;border-radius:4px}
     <button id="purge">Vider</button>
    </section>
   </div>
- </div>
 </div>
 
 <details class="card small muted">
@@ -396,7 +399,7 @@ function renderDataDisc(){
    title.append(a);
    const d=document.createElement('span');d.className='d';d.textContent=f.duration?dur(f.duration):'';
    const s=document.createElement('span');s.className='s';s.textContent=mb(f.size);
-   row.append(n,title,d,s);list.append(row);
+   row.append(n,title,d,s);playable(row,t.files.indexOf(f),f.title||f.path.split('/').pop());list.append(row);
   });
  });
  const lossy=t.summary.filter(g=>!g.lossless).map(g=>g.codec);
@@ -433,6 +436,14 @@ function renderDisc(){
  show($('edit-titles'),!unknown&&!state.editing);
 }
 
+function playable(row,value,name){
+ row.classList.add('playable');row.tabIndex=0;row.setAttribute('role','button');
+ row.setAttribute('aria-label','Lire '+name);row.title='Lire sur le lecteur choisi';
+ const go=()=>{if(!remotePlayer()){notice('Choisissez un lecteur dans la télécommande.');return;}
+  notice('Lecture de « '+name+' »…');remoteAct('play_track',value);};
+ row.onclick=go;row.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go();}};
+}
+
 function renderTracks(){
  if(state.details&&state.details.kind==='data')return;
  const r=selectedRelease()||{};
@@ -449,7 +460,7 @@ function renderTracks(){
   const d=document.createElement('span');d.className='d';d.textContent=dur(t.duration_s);
   const s=document.createElement('span');s.className='s';
   if(reading===t.number){s.textContent='lecture…';s.classList.add('now');}else if(cached.has(t.number))s.textContent='en cache';
-  row.append(n,title,d,s);box.append(row);
+  row.append(n,title,d,s);playable(row,t.number,info.title||('Piste '+t.number));box.append(row);
  }
 }
 
@@ -508,7 +519,7 @@ function renderStatus(d){
  }else if(d.drive_status==='tray_open'){pill.className='pill';pill.textContent='Tiroir ouvert';}
  else{pill.className='pill';pill.textContent='Aucun disque';}
  const loading=d.disc_present&&!d.disc_id;
- show($('empty'),!d.disc_present||loading);show($('disc'),!!d.disc_present&&!loading);
+ show($('empty'),!d.disc_present||loading);show($('disc'),!!d.disc_present&&!loading);show($('rip-card'),!!d.disc_present&&!loading);
  $('empty-title').textContent=loading?'Lecture du disque…':(d.drive_status==='tray_open'?'Tiroir ouvert':'Insérez un CD');
  $('empty-hint').textContent=loading?'Un CD de fichiers peut prendre jusqu’à une minute.':'Un CD audio ou un CD de fichiers (MP3, FLAC…) apparaîtra ici et dans Music Assistant.';
  $('insert').disabled=!!d.disc_present;

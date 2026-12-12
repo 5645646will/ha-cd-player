@@ -49,5 +49,53 @@ class DiscIdTest(unittest.TestCase):
         self.assertEqual(disc["offsets"], [150, 22500])
 
 
+class FakeDrive:
+    """Answers the TOC ioctls like the Linux cdrom driver."""
+
+    def __init__(self, entries, leadout):
+        self.entries = dict(entries)  # number -> (lsn, ctrl)
+        self.entries[main.CDROM_LEADOUT] = (leadout, 0)
+
+    def ioctl(self, fd, request, buf, mutate):
+        import struct
+        if request == main.CDROMREADTOCHDR:
+            numbers = [n for n in self.entries if n != main.CDROM_LEADOUT]
+            buf[0], buf[1] = min(numbers), max(numbers)
+        elif request == main.CDROMREADTOCENTRY:
+            number = buf[0]
+            lsn, ctrl = self.entries[number]
+            buf[:] = struct.pack("BBBxiB3x", number, (ctrl << 4) | 1, 1, lsn, 0)
+        return 0
+
+
+class IoctlTocTest(unittest.TestCase):
+    def read(self, drive):
+        saved = (main.fcntl.ioctl, main.os.open, main.os.close)
+        main.fcntl.ioctl = drive.ioctl
+        main.os.open = lambda *a: 99
+        main.os.close = lambda fd: None
+        try:
+            return main.read_toc_ioctl("/dev/sr0")
+        finally:
+            main.fcntl.ioctl, main.os.open, main.os.close = saved
+
+    def test_disc_id_from_the_drive_toc(self):
+        drive = FakeDrive({i: (frame - 150, 0x2) for i, frame in enumerate(TOC[3:], start=1)},
+                          TOC[2] - 150)
+        disc = self.read(drive)
+        self.assertEqual(disc["disc_id"], EXPECTED_ID)
+        self.assertEqual(disc["source"], "ioctl")
+        self.assertEqual(disc["track_flags"][1],
+                         {"copy_permitted": True, "channels": 2, "preemphasis": False})
+        self.assertNotIn("cd_text", disc)  # read later, only when needed
+
+    def test_enhanced_cd_and_data_disc(self):
+        disc = self.read(FakeDrive({1: (0, 0), 2: (22350, 1), 3: (179850, 4)}, 224850))
+        self.assertEqual((disc["track_count"], disc["leadout"]), (2, 179850 - 11400 + 150))
+        self.assertTrue(disc["track_flags"][2]["preemphasis"])
+        with self.assertRaises(main.NotAudioDisc):
+            self.read(FakeDrive({1: (0, 4)}, 300000))
+
+
 if __name__ == "__main__":
     unittest.main()
