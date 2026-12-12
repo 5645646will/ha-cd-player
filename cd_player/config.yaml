@@ -1,5 +1,5 @@
 name: "CD Audio Player"
-version: "0.10.2"
+version: "0.10.3"
 slug: "cd_player"
 description: "USB audio CD playback and FLAC ripping for Home Assistant"
 url: "https://github.com/5645646will/ha-cd-player"
@@ -17,6 +17,7 @@ map:
     path: /media
 services:
   - mqtt:want
+hassio_api: true
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:disc

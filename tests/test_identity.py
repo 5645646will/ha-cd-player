@@ -109,6 +109,26 @@ class FakeMusicAssistant:
         self.played.append((player_id, album_id))
 
 
+class MusicAssistantLinkTest(unittest.TestCase):
+    def tearDown(self):
+        main.supervisor_get = self.saved
+        main._ma_link.clear()
+
+    def link(self, installed):
+        self.saved = main.supervisor_get
+        main._ma_link.clear()
+        main.supervisor_get = lambda path: installed.get(path)
+        return main.music_assistant_link()
+
+    def test_sidebar_path_of_the_installed_addon(self):
+        beta = "/addons/d5369777_music_assistant_beta/info"
+        self.assertEqual(self.link({beta: {"version": "2.8.0b1", "state": "started"}}),
+                         "/d5369777_music_assistant_beta")
+
+    def test_official_addon_when_supervisor_is_silent(self):
+        self.assertEqual(self.link({}), "/d5369777_music_assistant")
+
+
 class AutoplayTest(unittest.TestCase):
     def setUp(self):
         self.saved = (main.music_assistant_client, dict(main.SETTINGS))
