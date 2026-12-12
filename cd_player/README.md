@@ -4,7 +4,7 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.10.3 makes the inserted CD a source in Music Assistant:
+Version 0.11.0 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that
@@ -20,6 +20,9 @@ Version 0.10.3 makes the inserted CD a source in Music Assistant:
   cache, and the tracks being listened to are ripped first.
 - Shows the audio format of the inserted disc: PCM 16 bits / 44.1 kHz /
   1411 kbit/s for an audio CD (with pre-emphasis and CD-Text flags).
+- **Remote**: the page has play/pause, previous, next, stop, power and volume
+  for a Music Assistant player, shows what it is playing, and can start the
+  disc on it (needs `music_assistant_token`).
 - **Data discs** (CD or DVD of MP3, FLAC, WAV, Ogg, AAC… files): the page
   lists the files with codec, sample rate, bit depth and bitrate, grouped
   by folder (one collapsible block per album on a compilation). "Extraire"
