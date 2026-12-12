@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.10.3"
+VERSION = "0.11.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -1095,6 +1095,46 @@ def music_assistant_client():
     return musicassistant.MusicAssistant(OPTIONS.get("music_assistant_url"), token)
 
 
+def disc_album_ids(disc_id):
+    """Subsonic album ids of the disc in the drive."""
+    if disc_id.startswith("data-"):
+        return [a["id"] for a in data_library(current_disc()).all_albums()]
+    return [f"al-{disc_id}"]
+
+
+def _find_player(client, player_id):
+    player = next((p for p in client.players() if p["id"] == player_id), None)
+    if player is None:
+        raise RuntimeError("Lecteur introuvable dans Music Assistant.")
+    return player
+
+
+def playback(player_id):
+    """Now playing on a Music Assistant player, for the page's remote."""
+    client = music_assistant_client()
+    player = _find_player(client, player_id)
+    try:
+        queue = client.queue(player_id)
+    except RuntimeError:
+        queue = None
+    return musicassistant.now_playing(player, queue)
+
+
+def playback_control(body):
+    player_id = str(body.get("player") or "")
+    action = str(body.get("action") or "")
+    if not player_id:
+        raise ValueError("Choisissez un lecteur.")
+    client = music_assistant_client()
+    if action == "play_disc":
+        disc = current_disc()
+        client.play_album(player_id, disc_album_ids(disc["disc_id"]))
+    else:
+        client.control(player_id, action, body.get("value"))
+    time.sleep(0.4)  # let MA apply it before the page reads the new state
+    return playback(player_id)
+
+
 _autoplay_status = {"at": None, "ok": None, "message": ""}
 
 
@@ -1120,11 +1160,7 @@ def autoplay(disc_id):
                   f"(powered={player.get('powered')}, "
                   f"power_control={player.get('power_control')}).", flush=True)
             return
-        if disc_id.startswith("data-"):
-            albums = [a["id"] for a in data_library(current_disc()).all_albums()]
-        else:
-            albums = [f"al-{disc_id}"]
-        client.play_album(player_id, albums)
+        client.play_album(player_id, disc_album_ids(disc_id))
         _autoplay_status.update(at=time.time(), ok=True,
                                 message=f"Lecture lancée sur {player['name']}.")
         print(f"[CD Player] Autoplay on {player['name']} "
@@ -1729,6 +1765,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/manual": lambda body: self.after_change(save_manual_entry(body)),
             "/api/identify/refresh": lambda body: self.after_change(refresh_identity()),
             "/api/settings": lambda body: update_settings(body),
+            "/api/playback": playback_control,
         }
         action = actions.get(self.path.rstrip("/"))
         if action is None:
@@ -1775,6 +1812,14 @@ class Handler(BaseHTTPRequestHandler):
                 if HA_BRIDGE else {"enabled": False}
             )
             send_json(self, status)
+            return
+
+        if self.path.startswith("/api/playback"):
+            query = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+            try:
+                send_json(self, playback(query.get("player", "")))
+            except RuntimeError as exc:
+                send_json(self, {"error": str(exc)}, 200)
             return
 
         if self.path in ("/api/players", "/api/players/"):
