@@ -27,6 +27,8 @@ COVER = f"{BASE}/cover"
 PUBLISH_INTERVAL = 5  # seconds
 NO_PLAYER = "Aucun"
 FORMATS = {"FLAC": "flac", "MP3": "mp3", "Opus": "opus", "WAV": "wav"}
+READ_AHEAD = {"Désactivée": "off", "Piste en cours et suivante": "track",
+              "Tout le disque": "disc"}
 
 
 def supervisor_mqtt():
@@ -88,6 +90,11 @@ def entity_configs(version, players):
         entity("binary_sensor", "playing", "Lecture en cours", icon="mdi:play-circle",
                device_class="running", payload_on="ON", payload_off="OFF", **value("playing")),
         entity("button", "eject", "Éjecter", icon="mdi:eject", command_topic=command("eject")),
+        entity("button", "insert", "Insérer", icon="mdi:tray-arrow-down",
+               command_topic=command("insert")),
+        entity("select", "read_ahead_mode", "Mode de lecture anticipée", icon="mdi:download",
+               command_topic=command("read_ahead_mode"), options=list(READ_AHEAD),
+               entity_category="config", **value("read_ahead_mode")),
         entity("button", "rip", "Extraire le CD", icon="mdi:content-save",
                command_topic=command("rip")),
         entity("button", "rip_cancel", "Annuler l'extraction", icon="mdi:cancel",
@@ -126,7 +133,9 @@ def command_value(object_id, payload, players):
         return (object_id, match) if match else (None, None)
     if object_id == "rip_format":
         return (object_id, FORMATS[text]) if text in FORMATS else (None, None)
-    if object_id in ("eject", "rip", "rip_cancel", "ma_sync"):
+    if object_id == "read_ahead_mode":
+        return (object_id, READ_AHEAD[text]) if text in READ_AHEAD else (None, None)
+    if object_id in ("eject", "insert", "rip", "rip_cancel", "ma_sync"):
         return object_id, None
     return None, None
 
@@ -222,6 +231,9 @@ class HaBridge:
             "autoplay_player": player,
             "rip_format": fmt,
             "rip_secure": on(state.get("rip_secure")),
+            "read_ahead_mode": next((label for label, v in READ_AHEAD.items()
+                                     if v == state.get("read_ahead_mode")),
+                                    "Piste en cours et suivante"),
         }
 
     def publish_state(self):

@@ -18,6 +18,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cdaudio
+import datadisc
 import discstore
 import ha_entities
 import musicassistant
@@ -29,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -122,8 +123,9 @@ def device_status():
                 result["disc_present"] = True
                 result["disc_error"] = str(exc)
             result["drive_status"] = DRIVE_STATUS_NAMES.get(_last_drive_status)
-    result["streaming"] = READER.busy or CACHE.busy
-    result["read_ahead"] = CACHE.status() if OPTIONS.get("read_ahead") else None
+    result["streaming"] = READER.busy or _active_streams[0] > 0
+    result["read_ahead_mode"] = SETTINGS.get("read_ahead_mode")
+    result["read_ahead"] = CACHE.status() if read_ahead_on() else None
     return result
 
 
@@ -204,6 +206,26 @@ DATA_SESSION_GAP_FRAMES = 11400
 CD_INFO_TRACK_RE = re.compile(
     r"^\s*(\d+):\s+\d+:\d+:\d+\s+(\d+)\s+(\S+)", re.MULTILINE
 )
+CD_INFO_FLAGS_RE = re.compile(
+    r"^\s*(\d+):\s+\d+:\d+:\d+\s+\d+\s+audio\s+(\S+)\s+(\S+)\s+(\d+)\s+(\S+)",
+    re.MULTILINE,
+)
+
+
+class NotAudioDisc(RuntimeError):
+    """The disc has no audio track: a data CD or DVD."""
+
+
+def parse_track_flags(output):
+    """Per audio track: copy permitted, channel count, pre-emphasis."""
+    flags = {}
+    for number, _green, copy, channels, preemphasis in CD_INFO_FLAGS_RE.findall(output):
+        flags[int(number)] = {
+            "copy_permitted": copy.lower() in ("yes", "true"),
+            "channels": int(channels),
+            "preemphasis": preemphasis.lower() in ("yes", "true"),
+        }
+    return flags
 
 
 def musicbrainz_disc_id(first_track, last_track, leadout, offsets):
@@ -292,7 +314,7 @@ def parse_cd_info_output(output):
         tracks.pop()
         data_tracks_skipped += 1
     if not any(is_audio for _, _, is_audio in tracks):
-        raise RuntimeError("Ce disque ne contient aucune piste audio.")
+        raise NotAudioDisc("Ce disque ne contient aucune piste audio.")
 
     disc = build_disc(
         tracks[0][0],
@@ -302,6 +324,8 @@ def parse_cd_info_output(output):
     )
     disc["data_tracks_skipped"] = data_tracks_skipped
     disc["cd_text"] = parse_cd_text(output)
+    disc["track_flags"] = parse_track_flags(output)
+    disc["kind"] = "audio"
     return disc
 
 
@@ -344,6 +368,8 @@ def read_disc_toc():
             "--no-cddb", "--no-analyze", "--no-vcd", "--no-ioctl",
             f"--cdrom-device={DEVICE}",
         ]))
+    except NotAudioDisc:
+        return read_data_disc()
     except RuntimeError as exc:
         first_error = exc
     try:
@@ -351,7 +377,24 @@ def read_disc_toc():
             run_tool(["cd-discid", "--musicbrainz", DEVICE])
         )
     except RuntimeError:
+        pass
+    try:
+        return read_data_disc()  # cd-info may not read some DVDs.
+    except RuntimeError:
         raise first_error
+
+
+def read_data_disc():
+    print("[CD Player] Data disc: reading its files.", flush=True)
+    disc = datadisc.read_data_disc(DEVICE)
+    print(f"[CD Player] Data disc: {len(disc['audio_files'])} audio file(s).", flush=True)
+    return disc
+
+
+def is_data(disc):
+    """True for a data disc: `disc` is a TOC or the disc state holding one."""
+    toc = disc.get("toc")
+    return (toc if isinstance(toc, dict) else disc).get("kind") == "data"
 
 
 def forget_disc():
@@ -386,10 +429,11 @@ def current_disc():
     toc = get_disc()
     with _state_lock:
         if _state["disc_id"] != toc["disc_id"]:
-            _state.update(disc_id=toc["disc_id"], toc=toc, tracks=tracks_from_toc(toc),
+            _state.update(disc_id=toc["disc_id"], toc=toc,
+                          tracks=[] if is_data(toc) else tracks_from_toc(toc),
                           identity=None, identity_at=0.0, cover=None)
         disc = dict(_state)
-    if (OPTIONS.get("read_ahead") and CACHE.disc_id != disc["disc_id"]
+    if (read_ahead_on() and not is_data(disc) and CACHE.disc_id != disc["disc_id"]
             and not RIPPER.uses_drive):
         start_read_ahead(disc)
     return disc
@@ -709,6 +753,9 @@ def identify_cached():
     Music Assistant's many API calls don't each wait on MusicBrainz.
     """
     disc = current_disc()
+    if is_data(disc):
+        return {"identified": False, "kind": "data", "releases": [], "selected": None,
+                "message": "CD de données : pas de recherche MusicBrainz."}
     identity = disc["identity"]
     if identity is not None and (
         identity.get("identified")
@@ -825,15 +872,35 @@ def rip_settings(overrides=None):
 def start_rip(overrides=None):
     settings = rip_settings(overrides)
     disc = disc_with_identity()
+    if is_data(disc):
+        return RIPPER.start_copy(DEVICE, disc["toc"], settings)
     cover = cover_art(disc)
-    use_cache = (settings["mode"] != "secure" and OPTIONS.get("read_ahead")
+    use_cache = (settings["mode"] != "secure" and read_ahead_on()
                  and CACHE.disc_id == disc["disc_id"])
-    if settings["mode"] == "secure" and CACHE.disc_id:
-        CACHE.clear()  # Secure mode reads the drive itself, slowly and carefully.
-    return RIPPER.start(
+    tee = None
+    if settings["mode"] == "secure":
+        # Secure mode reads the drive itself, slowly and carefully. What it
+        # reads goes into the cache too, so playback goes on during the rip.
+        try:
+            if CACHE.disc_id == disc["disc_id"] or CACHE.has_room(disc["tracks"]):
+                CACHE.start_external(disc["disc_id"], disc["tracks"])
+                tee = CACHE.put
+            elif CACHE.disc_id:
+                CACHE.clear()
+        except OSError as exc:
+            print(f"[CD Player] No playback during the rip: {exc}", flush=True)
+            if CACHE.disc_id:
+                CACHE.clear()
+    status = RIPPER.start(
         disc, album_metadata(disc), lambda n: track_metadata(disc, n), cover, settings,
-        cache=CACHE if use_cache else None,
+        cache=CACHE if use_cache else None, tee=tee,
     )
+    if tee:
+        def after_rip(thread=RIPPER._thread):
+            thread.join()
+            CACHE.end_external(resume=read_ahead_on())
+        threading.Thread(target=after_rip, daemon=True).start()
+    return status
 
 
 def purge_disc_store():
@@ -848,6 +915,33 @@ def purge_disc_store():
 
 CDROMEJECT = 0x5309
 CDROM_LOCKDOOR = 0x5329
+
+
+CDROMCLOSETRAY = 0x5319
+
+
+def insert_disc():
+    """Close the tray (drives with a motorised tray only)."""
+    with _disc_lock:
+        try:
+            subprocess.run(["eject", "-t", DEVICE], check=True, capture_output=True,
+                           text=True, timeout=20)
+        except (FileNotFoundError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired) as exc:
+            print(f"[CD Player] eject -t failed ({exc}), trying ioctl.", flush=True)
+            try:
+                fd = os.open(DEVICE, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    fcntl.ioctl(fd, CDROMCLOSETRAY)
+                finally:
+                    os.close(fd)
+            except OSError as err:
+                raise RuntimeError(
+                    "Impossible de refermer le tiroir : ce lecteur ne le permet peut-être "
+                    f"pas ({err})."
+                )
+    print("[CD Player] Tray closed.", flush=True)
+    return {"ok": True, "message": "Tiroir refermé : lecture du disque…"}
 
 
 def eject_disc():
@@ -879,9 +973,34 @@ def eject_disc():
     return {"ok": True, "message": "Disque éjecté."}
 
 
+READ_AHEAD_MODES = ("off", "track", "disc")
 SETTINGS = {"autoplay": False, "autoplay_player": "", "autoplay_only_if_on": True,
-            "rip_format": None, "rip_secure": None}
+            "rip_format": None, "rip_secure": None,
+            "read_ahead_mode": "track" if OPTIONS.get("read_ahead", True) else "off"}
 SETTINGS.update({k: v for k, v in discstore.load_settings().items() if k in SETTINGS})
+if SETTINGS["read_ahead_mode"] not in READ_AHEAD_MODES:
+    SETTINGS["read_ahead_mode"] = "track"
+CACHE.set_scope(SETTINGS["read_ahead_mode"])
+
+
+def read_ahead_on():
+    return SETTINGS.get("read_ahead_mode", "track") != "off"
+
+
+def set_read_ahead_mode(mode):
+    """off, track (played track and the next) or disc (whole disc at insertion)."""
+    if mode not in READ_AHEAD_MODES:
+        raise ValueError(f"mode de lecture anticipée inconnu : {mode}")
+    SETTINGS["read_ahead_mode"] = mode
+    if mode == "off":
+        if CACHE.disc_id:
+            CACHE.clear()
+        return
+    CACHE.set_scope(mode)
+    try:
+        current_disc()  # Starts the cache for the disc in the drive.
+    except RuntimeError:
+        pass
 
 
 def update_settings(changes):
@@ -895,6 +1014,8 @@ def update_settings(changes):
         SETTINGS["rip_format"] = changes["rip_format"]
     if "rip_secure" in changes:
         SETTINGS["rip_secure"] = bool(changes["rip_secure"])
+    if "read_ahead_mode" in changes:
+        set_read_ahead_mode(changes["read_ahead_mode"])
     discstore.save_settings(SETTINGS)
     return SETTINGS
 
@@ -913,6 +1034,8 @@ def autoplay(disc_id):
     """Play the new disc on the default player, if the page asks for it."""
     if not SETTINGS.get("autoplay") or not SETTINGS.get("autoplay_player"):
         return
+    if disc_id.startswith("data-"):
+        return  # Data discs are not served to Music Assistant.
     if RIPPER.uses_drive:
         _autoplay_status.update(at=time.time(), ok=False,
                                 message="Lecture auto ignorée : extraction en cours.")
@@ -1030,7 +1153,9 @@ def ha_state():
     elif ripping:
         label = "Extraction"
     elif not present:
-        label = "Aucun disque"
+        label = "Tiroir ouvert" if status.get("drive_status") == "tray_open" else "Aucun disque"
+    elif disc.get("toc") and is_data(disc):
+        label = "CD de données"
     elif playing:
         label = "Lecture"
     elif identity is not None and not identity.get("identified") and not release:
@@ -1039,6 +1164,10 @@ def ha_state():
         label = "Prêt"
     ra = status.get("read_ahead") or {}
     tracks = disc.get("tracks") or []
+    data = bool(disc.get("toc")) and is_data(disc)
+    if data:
+        artist, album = datadisc.album_folder(disc["toc"])
+        release = {"artist": artist, "title": album, "source": "data"}
     titles = [track_metadata(disc, t["number"])["title"] for t in tracks]
     settings = rip_settings()
     return {
@@ -1047,11 +1176,12 @@ def ha_state():
         "playing": playing,
         "artist": release.get("artist"),
         "album": release.get("title") or ("CD audio" if present else None),
-        "track_count": len(tracks),
+        "track_count": len(disc["toc"]["audio_files"]) if data else len(tracks),
         "rip_percent": rip.get("percent", 0) if ripping or rip.get("state") == "done" else 0,
         "rip_message": rip.get("message"),
         "read_ahead_percent": (int(100 * ra["cached_bytes"] / ra["total_bytes"])
                                if ra.get("total_bytes") else 0),
+        "read_ahead_mode": SETTINGS.get("read_ahead_mode"),
         "autoplay": SETTINGS.get("autoplay"),
         "autoplay_only_if_on": SETTINGS.get("autoplay_only_if_on"),
         "autoplay_player": SETTINGS.get("autoplay_player"),
@@ -1070,7 +1200,44 @@ def ha_state():
             "source": release.get("source"),
             "duration_s": round(sum(t["duration_s"] for t in tracks)),
             "tracks": titles,
+            "kind": "data" if data else ("audio" if disc["disc_id"] else None),
+            "formats": ([f"{g['files']} {g['codec']}" for g in disc["toc"]["summary"]]
+                        if data else (["PCM 16 bits 44,1 kHz"] if disc["disc_id"] else [])),
         },
+    }
+
+
+def disc_details(disc):
+    """Tracks (audio CD) or files (data disc), with their audio format."""
+    toc = disc["toc"]
+    if is_data(disc):
+        keys = ("path", "size", "codec", "lossless", "sample_rate", "bits", "channels",
+                "bitrate", "bitrate_mode", "duration")
+        return {
+            "disc_id": disc["disc_id"], "kind": "data", "volume": toc.get("volume"),
+            "summary": toc["summary"], "audio_bytes": toc["audio_bytes"],
+            "file_count": toc["file_count"], "tracks": [],
+            "files": [dict({k: f.get(k) for k in keys},
+                           title=(f.get("tags") or {}).get("title"),
+                           artist=(f.get("tags") or {}).get("artist"))
+                      for f in toc["audio_files"]],
+        }
+    flags = toc.get("track_flags") or {}
+    return {
+        "disc_id": disc["disc_id"], "kind": "audio",
+        "format": {
+            "codec": "PCM", "bits": 16, "sample_rate": 44100,
+            "channels": max([f["channels"] for f in flags.values()] or [2]),
+            "bitrate": 1411,
+            "preemphasis_tracks": sorted(n for n, f in flags.items() if f["preemphasis"]),
+            "data_tracks": toc.get("data_tracks_skipped", 0),
+            "cd_text": bool(toc.get("cd_text")),
+        },
+        "tracks": [
+            dict(track, **track_metadata(disc, track["number"]),
+                 preemphasis=(flags.get(track["number"]) or {}).get("preemphasis", False))
+            for track in disc["tracks"]
+        ],
     }
 
 
@@ -1085,6 +1252,8 @@ def ha_action(action, value):
     """A button, switch or select changed in Home Assistant."""
     if action == "eject":
         eject_disc()
+    elif action == "insert":
+        insert_disc()
     elif action == "rip":
         start_rip()
     elif action == "rip_cancel":
@@ -1092,7 +1261,7 @@ def ha_action(action, value):
     elif action == "ma_sync":
         sync_music_assistant("demande depuis Home Assistant")
     elif action in ("autoplay", "autoplay_only_if_on", "autoplay_player",
-                    "rip_format", "rip_secure"):
+                    "rip_format", "rip_secure", "read_ahead_mode"):
         update_settings({action: value})
 
 
@@ -1190,6 +1359,8 @@ class SubsonicHandler(BaseHTTPRequestHandler):
         library = None
         try:
             disc = disc_with_identity()
+            if is_data(disc):
+                raise RuntimeError("Data disc: not served to Music Assistant yet.")
             library = subsonic.Library(
                 disc, album_metadata(disc), lambda n: track_metadata(disc, n)
             )
@@ -1223,7 +1394,7 @@ class SubsonicHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def send_stream(self, song_id, head):
-        if RIPPER.uses_drive:
+        if RIPPER.uses_drive and not CACHE.external:
             self.send_error(503, "Extraction en cours : lecture indisponible")
             return
         parsed = subsonic.parse_track_id(song_id)
@@ -1290,7 +1461,12 @@ class SubsonicHandler(BaseHTTPRequestHandler):
                 if chunk:
                     self.wfile.write(chunk)
 
-            if OPTIONS.get("read_ahead") and CACHE.disc_id == disc["disc_id"]:
+            if CACHE.external and CACHE.disc_id == disc["disc_id"]:
+                # Secure rip in progress: rip this track (and the next) first.
+                RIPPER.prioritize(*[n for n in (number, number + 1)
+                                     if not CACHE.is_complete(n)])
+                CACHE.read(number, offset, remaining, self.wfile.write, timeout=600)
+            elif read_ahead_on() and CACHE.disc_id == disc["disc_id"]:
                 CACHE.read(number, offset, remaining, self.wfile.write)
             else:
                 READER.stream(number, sector, remaining + skip, write)
@@ -1332,6 +1508,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         actions = {
             "/api/eject": lambda body: eject_disc(),
+            "/api/insert": lambda body: insert_disc(),
             "/api/release": lambda body: self.after_change(
                 select_release(str(body.get("id") or ""))),
             "/api/manual": lambda body: self.after_change(save_manual_entry(body)),
@@ -1410,13 +1587,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/tracks", "/api/tracks/"):
             try:
                 disc = current_disc()
-                send_json(self, {
-                    "disc_id": disc["disc_id"],
-                    "tracks": [
-                        dict(track, **track_metadata(disc, track["number"]))
-                        for track in disc["tracks"]
-                    ],
-                })
+                send_json(self, disc_details(disc))
             except RuntimeError as exc:
                 send_json(self, {"error": str(exc)}, 404)
             return

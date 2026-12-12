@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from http.server import ThreadingHTTPServer
@@ -264,6 +265,21 @@ class ReadAheadTests(unittest.TestCase):
         cache._thread.join(5)
         self.assertTrue(cache.status()["complete"])
 
+    def test_track_mode_reads_only_what_is_played(self):
+        cache = self.make_cache()
+        cache.set_scope("track")
+        tracks = main.tracks_from_toc(FAKE_TOC)
+        cache.start("d", tracks)
+        time.sleep(0.5)
+        self.assertEqual(cache.status()["cached_bytes"], 0)  # Nothing read yet.
+        data = self.collect(cache, 1, 0, 150 * SECTOR)
+        self.assertEqual(data[-2:], bytes([1, 149]))
+        for _ in range(50):  # The next track follows.
+            if cache.is_complete(2):
+                break
+            time.sleep(0.1)
+        self.assertTrue(cache.is_complete(2))
+
     def test_jumps_to_requested_track_then_fills_gaps(self):
         os.environ["FAKE_CDPARANOIA_DELAY"] = "0.01"
         self.addCleanup(os.environ.pop, "FAKE_CDPARANOIA_DELAY")
@@ -333,6 +349,31 @@ class RipperTests(unittest.TestCase):
                               "--sign=signed", path], capture_output=True).stdout
         self.assertEqual(pcm[:2], bytes([2, 0]))
         self.assertEqual(len(pcm), 225 * SECTOR)
+
+    def test_playback_goes_on_during_secure_rip(self):
+        install_fake_disc()
+        disc = main.disc_with_identity()
+        cache = readahead.DiscCache("/dev/null", root=tempfile.mkdtemp())
+        cache.start_external(disc["disc_id"], disc["tracks"])
+        rp = ripper.Ripper("/dev/null")
+        os.environ["FAKE_CDPARANOIA_DELAY"] = "0.004"
+        try:
+            rp.start(disc, main.album_metadata(disc), lambda n: main.track_metadata(disc, n),
+                     None, dict(main.rip_settings(), format="wav", mode="secure"),
+                     tee=cache.put)
+            rp.prioritize(2)
+            got = bytearray()
+            cache.read(2, 0, 225 * SECTOR, got.extend, timeout=30)
+            rp._thread.join(60)
+        finally:
+            os.environ.pop("FAKE_CDPARANOIA_DELAY", None)
+            self.addCleanup(shutil.rmtree, os.environ["MEDIA_ROOT"], True)
+        self.assertEqual(rp.status["state"], "done", rp.status)
+        self.assertEqual(len(got), 225 * SECTOR)
+        self.assertEqual(bytes(got[SECTOR * 10:SECTOR * 10 + 2]), bytes([2, 10]))
+        cache.end_external(resume=False)
+        self.assertTrue(cache.is_complete(1) and cache.is_complete(2))
+        cache.clear()
 
     @unittest.skipUnless(shutil.which("lame") and shutil.which("ffprobe"), "lame missing")
     def test_mp3(self):
