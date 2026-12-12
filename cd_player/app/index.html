@@ -564,7 +564,17 @@ function renderStatus(d){
  else if(d.disc_present)renderTracks();
 }
 
-async function poll(){try{renderStatus(await api('./api/status'));}catch(e){$('pill').className='pill warn';$('pill').textContent='Add-on injoignable';}}
+let fastUntil=0,polling=false;
+async function poll(){
+ if(polling)return;polling=true;
+ try{const d=await api('./api/status');renderStatus(d);
+  // A disc being read: check again every second, so it shows up at once.
+  if(d.reading||(d.disc_present&&!d.disc_id)||d.drive_status==='tray_open'||(d.analysis&&d.analysis.running))fastUntil=Date.now()+3000;
+ }catch(e){$('pill').className='pill warn';$('pill').textContent='Add-on injoignable';}
+ finally{polling=false;}
+}
+let lastPoll=0;
+setInterval(()=>{const now=Date.now();if(now-lastPoll>=(now<fastUntil?1000:4000)){lastPoll=now;poll();}},500);
 
 async function loadPlayers(){
  const sel=$('player');
@@ -586,7 +596,7 @@ async function act(fn,doneText){
 const saveSettings=()=>act(()=>api('./api/settings',{autoplay:$('auto').checked,autoplay_only_if_on:$('auto-on').checked,autoplay_player:$('player').value}));
 $('auto').onchange=saveSettings;$('auto-on').onchange=saveSettings;$('player').onchange=saveSettings;
 $('ra-mode').onchange=()=>act(()=>api('./api/settings',{read_ahead_mode:$('ra-mode').value}),'Lecture anticipée : '+$('ra-mode').selectedOptions[0].textContent+'.');
-$('insert').onclick=async()=>{$('insert').disabled=true;notice('Fermeture du tiroir…');await act(()=>api('./api/insert',{}),'Tiroir refermé : lecture du disque…');poll();};
+$('insert').onclick=async()=>{$('insert').disabled=true;notice('Fermeture du tiroir…');await act(()=>api('./api/insert',{}),'Tiroir refermé : lecture du disque…');fastUntil=Date.now()+20000;poll();};
 $('eject').onclick=async()=>{$('eject').disabled=true;await act(()=>api('./api/eject',{}),'Disque éjecté.');poll();};
 $('resync').onclick=()=>act(async()=>{const d=await api('./api/sync',{});notice('Music Assistant : '+d.message);});
 $('edition').onchange=async e=>{const d=await act(()=>api('./api/release',{id:e.target.value}),'Édition changée : Music Assistant va se mettre à jour.');if(d){state.identity=d;renderDisc();renderStatus(state.status);}};
@@ -663,7 +673,7 @@ $('r-vol').oninput=()=>{$('r-vol-val').textContent=$('r-vol').value+' %';};
 $('r-vol').onchange=()=>remoteAct('volume',Number($('r-vol').value));
 $('r-disc').onclick=()=>remoteAct('play_disc');
 setInterval(pollRemote,3000);setInterval(tickRemote,1000);
-renderFormats();poll();loadPlayers();setInterval(poll,4000);
+renderFormats();loadPlayers();
 </script>
 </body>
 </html>

@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.11.1"
+VERSION = "0.11.2"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -1326,7 +1326,7 @@ def library_watcher():
     except RuntimeError:
         last = None
     while True:
-        time.sleep(5)
+        time.sleep(2)
         try:
             disc_id = current_id()
         except RuntimeError:
@@ -1334,6 +1334,7 @@ def library_watcher():
         if disc_id == last:
             continue
         last = disc_id
+        seen = time.monotonic()
         if disc_id and disc_id.startswith("data-"):
             wait_for_analysis(disc_id)
         if disc_id:
@@ -1345,6 +1346,8 @@ def library_watcher():
                 print(f"[CD Player] No metadata before sync: {exc}", flush=True)
         sync_music_assistant("CD inséré" if disc_id else "CD retiré")
         if disc_id:
+            print(f"[CD Player] Disc {disc_id}: titles, cover and MA sync took "
+                  f"{time.monotonic() - seen:.1f} s.", flush=True)
             autoplay(disc_id)
 
 
