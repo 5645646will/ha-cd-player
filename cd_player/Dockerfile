@@ -20,6 +20,7 @@ RUN apt-get update \
        lame \
        opus-tools \
        eject \
+       tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir paho-mqtt==2.1.0 pycdlib==1.23.0 mutagen==1.48.1
 

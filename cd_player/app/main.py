@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -30,7 +31,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.11.2"
+VERSION = "0.12.0"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -369,7 +370,16 @@ def parse_cd_info_output(output):
     if not tracks or leadout_lsn is None:
         raise RuntimeError("Aucune piste trouvée dans la sortie de cd-info.")
 
+    disc = toc_from_tracks(tracks, leadout_lsn, "cd-info")
+    disc["cd_text"] = parse_cd_text(output)
+    disc["track_flags"] = parse_track_flags(output)
+    return disc
+
+
+def toc_from_tracks(tracks, leadout_lsn, source):
+    """[(number, lsn, is_audio)] and the lead-out LSN -> TOC with disc ID."""
     data_tracks_skipped = 0
+    tracks = list(tracks)
     # Enhanced CD: drop trailing data track(s), the audio session ends earlier.
     while len(tracks) > 1 and not tracks[-1][2]:
         leadout_lsn = tracks[-1][1] - DATA_SESSION_GAP_FRAMES
@@ -382,13 +392,70 @@ def parse_cd_info_output(output):
         tracks[0][0],
         [lsn + LEAD_IN_FRAMES for _, lsn, _ in tracks],
         leadout_lsn + LEAD_IN_FRAMES,
-        "cd-info",
+        source,
     )
     disc["data_tracks_skipped"] = data_tracks_skipped
-    disc["cd_text"] = parse_cd_text(output)
-    disc["track_flags"] = parse_track_flags(output)
     disc["kind"] = "audio"
     return disc
+
+
+CDROMREADTOCHDR = 0x5305
+CDROMREADTOCENTRY = 0x5306
+CDROM_LEADOUT = 0xAA
+CDROM_LBA = 0x01
+
+
+def read_toc_ioctl(device=None):
+    """TOC straight from the drive's table (milliseconds, unlike cd-info).
+
+    cd-info also reads CD-Text and each track's ISRC, which takes 30 s on
+    some drives; the TOC alone is all the disc ID needs. CD-Text is read
+    later, only for discs MusicBrainz doesn't know.
+    """
+    import struct
+    try:
+        fd = os.open(device or DEVICE, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        raise RuntimeError(f"Lecteur inaccessible : {exc}") from exc
+    try:
+        header = bytearray(2)
+        fcntl.ioctl(fd, CDROMREADTOCHDR, header, True)
+        first, last = header[0], header[1]
+        if not 1 <= first <= last <= 99:
+            raise RuntimeError("Table des matières du CD illisible.")
+        entries = []
+        for number in list(range(first, last + 1)) + [CDROM_LEADOUT]:
+            buf = bytearray(struct.pack("BBBxiB3x", number, 0, CDROM_LBA, 0, 0))
+            fcntl.ioctl(fd, CDROMREADTOCENTRY, buf, True)
+            _track, adr_ctrl, _fmt, lba, _mode = struct.unpack("BBBxiB3x", bytes(buf))
+            entries.append((number, lba, adr_ctrl >> 4))
+    except OSError as exc:
+        raise RuntimeError(f"Lecture de la TOC impossible : {exc}") from exc
+    finally:
+        os.close(fd)
+    leadout = entries.pop()[1]
+    tracks = [(number, lba, not ctrl & 0x04) for number, lba, ctrl in entries]
+    disc = toc_from_tracks(tracks, leadout, "ioctl")
+    disc["track_flags"] = {
+        number: {"copy_permitted": bool(ctrl & 0x02), "channels": 4 if ctrl & 0x08 else 2,
+                 "preemphasis": bool(ctrl & 0x01)}
+        for number, _lba, ctrl in entries if not ctrl & 0x04}
+    return disc
+
+
+def read_cd_text(toc):
+    """CD-Text for a TOC read without it (cd-info is slow: only when needed)."""
+    if "cd_text" in toc:
+        return toc["cd_text"]
+    try:
+        output = run_tool(["cd-info", "--no-header", "--no-device-info", "--no-disc-mode",
+                           "--no-cddb", "--no-analyze", "--no-vcd", "--no-ioctl",
+                           f"--cdrom-device={DEVICE}"])
+        toc["cd_text"] = parse_cd_text(output)
+    except RuntimeError as exc:
+        print(f"[CD Player] CD-Text not read: {exc}", flush=True)
+        toc["cd_text"] = None
+    return toc["cd_text"]
 
 
 def parse_discid_musicbrainz_output(output):
@@ -421,9 +488,16 @@ def run_tool(command):
 def read_disc_toc():
     """Calculate the MusicBrainz disc ID and table of contents.
 
-    cd-info (libcdio) is preferred because it reports track types, which is
-    needed for Enhanced CDs. `cd-discid --musicbrainz` is the fallback.
+    The drive's TOC is read with ioctls (instant, with track types for
+    Enhanced CDs); cd-info (libcdio) and `cd-discid --musicbrainz` are the
+    fallbacks.
     """
+    try:
+        return read_toc_ioctl()
+    except NotAudioDisc:
+        return read_data_disc()
+    except RuntimeError as exc:
+        print(f"[CD Player] TOC ioctl failed, using cd-info: {exc}", flush=True)
     try:
         return parse_cd_info_output(run_tool([
             "cd-info", "--no-header", "--no-device-info", "--no-disc-mode",
@@ -776,6 +850,7 @@ def cd_text_release(disc):
 
 
 def unidentified_result(disc):
+    read_cd_text(disc)
     release = cd_text_release(disc)
     return {
         "identified": False,
@@ -1160,6 +1235,25 @@ def disc_album_ids(disc_id):
     return [f"al-{disc_id}"]
 
 
+def track_ids(disc, value):
+    """(album id, song id) of a track number (audio CD) or file index (data)."""
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("piste inconnue")
+    disc_id = disc["disc_id"]
+    if is_data(disc):
+        song = f"df-{disc_id}-{value}"
+        album = next((s["albumId"] for s in data_library(disc).all_songs() if s["id"] == song),
+                     None)
+        if album is None:
+            raise ValueError("fichier inconnu")
+        return album, song
+    if not any(t["number"] == value for t in disc["tracks"]):
+        raise ValueError("piste inconnue")
+    return f"al-{disc_id}", f"tr-{disc_id}-{value}"
+
+
 def _find_player(client, player_id):
     player = next((p for p in client.players() if p["id"] == player_id), None)
     if player is None:
@@ -1187,6 +1281,9 @@ def playback_control(body):
     if action == "play_disc":
         disc = current_disc()
         client.play_album(player_id, disc_album_ids(disc["disc_id"]))
+    elif action == "play_track":
+        album, track = track_ids(current_disc(), body.get("value"))
+        client.play_album(player_id, [album], start_track=track)
     else:
         client.control(player_id, action, body.get("value"))
     time.sleep(0.4)  # let MA apply it before the page reads the new state
@@ -1970,7 +2067,39 @@ def serve(port, handler):
     server.serve_forever()
 
 
+class TimestampedStream:
+    """Puts the local date and time in front of every log line.
+
+    Home Assistant gives add-ons the TZ variable; tzdata turns it into the
+    local time.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._at_line_start = True
+
+    def write(self, text):
+        with self._lock:
+            out = []
+            for part in text.splitlines(keepends=True):
+                if self._at_line_start and part.strip():
+                    out.append(time.strftime("%Y-%m-%d %H:%M:%S "))
+                out.append(part)
+                self._at_line_start = part.endswith("\n")
+            self._stream.write("".join(out))
+        return len(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 if __name__ == "__main__":
+    sys.stdout = TimestampedStream(sys.stdout)
+    sys.stderr = TimestampedStream(sys.stderr)
     threading.Thread(
         target=serve, args=(SUBSONIC_PORT, SubsonicHandler), daemon=True
     ).start()
