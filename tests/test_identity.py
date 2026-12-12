@@ -154,6 +154,21 @@ class RemoteTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.client.control("salon", "rm -rf")
 
+    def test_tracks_from_a_clicked_track(self):
+        disc = {"disc_id": "abc", "toc": {"kind": "audio"},
+                "tracks": [{"number": n} for n in (1, 2, 3)]}
+        self.assertEqual(main.tracks_from(disc, 2), ["tr-abc-2", "tr-abc-3"])
+        with self.assertRaises(ValueError):
+            main.tracks_from(disc, 9)
+        self.client.command = lambda command, **args: (
+            self.sent.append((command, args)) or
+            ([{"domain": "opensubsonic", "instance_id": "os--1"}]
+             if command == "config/providers" else None))
+        self.client.play_tracks("salon", ["tr-abc-2", "tr-abc-3"])
+        self.assertEqual(self.sent[-1], ("player_queues/play_media", {
+            "queue_id": "salon", "option": "replace",
+            "media": ["os--1://track/tr-abc-2", "os--1://track/tr-abc-3"]}))
+
     def test_now_playing(self):
         player = {"id": "salon", "name": "Salon", "available": True, "powered": True,
                   "volume": 30}

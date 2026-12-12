@@ -31,7 +31,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.12.0"
+VERSION = "0.12.1"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -1235,8 +1235,9 @@ def disc_album_ids(disc_id):
     return [f"al-{disc_id}"]
 
 
-def track_ids(disc, value):
-    """(album id, song id) of a track number (audio CD) or file index (data)."""
+def tracks_from(disc, value):
+    """Song ids from a track number (audio CD) or file index (data disc) to
+    the end of its album."""
     try:
         value = int(value)
     except (TypeError, ValueError):
@@ -1244,14 +1245,16 @@ def track_ids(disc, value):
     disc_id = disc["disc_id"]
     if is_data(disc):
         song = f"df-{disc_id}-{value}"
-        album = next((s["albumId"] for s in data_library(disc).all_songs() if s["id"] == song),
-                     None)
+        songs = data_library(disc).all_songs()
+        album = next((s["albumId"] for s in songs if s["id"] == song), None)
         if album is None:
             raise ValueError("fichier inconnu")
-        return album, song
-    if not any(t["number"] == value for t in disc["tracks"]):
+        ids = [s["id"] for s in songs if s["albumId"] == album]
+        return ids[ids.index(song):]
+    numbers = [t["number"] for t in disc["tracks"]]
+    if value not in numbers:
         raise ValueError("piste inconnue")
-    return f"al-{disc_id}", f"tr-{disc_id}-{value}"
+    return [f"tr-{disc_id}-{n}" for n in numbers[numbers.index(value):]]
 
 
 def _find_player(client, player_id):
@@ -1282,8 +1285,7 @@ def playback_control(body):
         disc = current_disc()
         client.play_album(player_id, disc_album_ids(disc["disc_id"]))
     elif action == "play_track":
-        album, track = track_ids(current_disc(), body.get("value"))
-        client.play_album(player_id, [album], start_track=track)
+        client.play_tracks(player_id, tracks_from(current_disc(), body.get("value")))
     else:
         client.control(player_id, action, body.get("value"))
     time.sleep(0.4)  # let MA apply it before the page reads the new state
