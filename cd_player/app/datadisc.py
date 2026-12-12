@@ -27,41 +27,154 @@ class DataDiscError(RuntimeError):
     pass
 
 
-def _open_iso(device):
+FACADES = ("rr_path", "joliet_path", "udf_path", "iso_path")  # preference on a tie
+CDROMMULTISESSION = 0x5310
+CDROM_LBA = 0x01
+SECTOR = 2048
+
+
+def last_session_start(handle):
+    """LBA where the last session of a multisession disc starts, else 0."""
     try:
-        import pycdlib
+        import fcntl
+        import struct
+        buf = bytearray(struct.pack("iBB2x", 0, CDROM_LBA, 0))
+        fcntl.ioctl(handle.fileno(), CDROMMULTISESSION, buf, True)
+        lba, _fmt, xa = struct.unpack("iBB2x", bytes(buf))
+    except (OSError, ImportError, ValueError):
+        return 0
+    return lba if xa and lba > 0 else 0
+
+
+class SessionReader:
+    """File object that reads the volume descriptors of a later session.
+
+    On a multisession disc each session writes a full filesystem whose
+    extents are absolute sector numbers, but its volume descriptors sit at
+    sector 16 of that session, not of the disc. pycdlib always reads them at
+    sector 16, so only that area is redirected.
+    """
+
+    def __init__(self, raw, session_start):
+        self._raw = raw
+        self._shift = session_start * SECTOR
+        self._pos = 0
+        count = 0
+        while count < 64:  # the descriptor set and the first sector after it
+            raw.seek(self._shift + (16 + count) * SECTOR)
+            head = raw.read(6)
+            count += 1
+            if head[1:6] not in (b"CD001", b"CDW02", b"BEA01", b"NSR02", b"NSR03",
+                                 b"TEA01", b"BOOT2"):
+                break
+        self._area = (16 * SECTOR, (16 + count) * SECTOR)
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            self._pos = offset
+        elif whence == 1:
+            self._pos += offset
+        else:
+            self._pos = self._raw.seek(offset, 2)
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def read(self, size=-1):
+        start, end = self._area
+        if size is None or size < 0:
+            size = max(end - self._pos, 0) if start <= self._pos < end else -1
+        if start <= self._pos < end:
+            size = min(size, end - self._pos) if size >= 0 else end - self._pos
+            self._raw.seek(self._pos + self._shift)
+        else:
+            self._raw.seek(self._pos)
+        data = self._raw.read(size)
+        self._pos += len(data)
+        return data
+
+    def readinto(self, buf):
+        data = self.read(len(buf))
+        buf[:len(data)] = data
+        return len(data)
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def close(self):
+        self._raw.close()
+
+
+def _new_iso(fp):
+    import pycdlib
+    iso = pycdlib.PyCdlib()
+    iso.open_fp(fp)
+    return iso
+
+
+def _open_iso(device):
+    """(iso, handle, session start); the last session is tried first."""
+    try:
+        import pycdlib  # noqa: F401
     except ImportError as exc:
         raise DataDiscError("pycdlib n'est pas installé.") from exc
     handle = open(device, "rb")
-    iso = pycdlib.PyCdlib()
-    try:
-        iso.open_fp(handle)
-    except Exception as exc:  # pycdlib raises its own exception types
-        handle.close()
-        raise DataDiscError(f"Système de fichiers du disque illisible : {exc}") from exc
-    if iso.has_rock_ridge():
-        facade = "rr_path"
-    elif iso.has_joliet():
-        facade = "joliet_path"
-    elif iso.has_udf():
-        facade = "udf_path"
-    else:
-        facade = "iso_path"
-    return iso, handle, facade
+    session = last_session_start(handle)
+    starts = [session, 0] if session else [0]
+    error = None
+    for start in starts:
+        fp = SessionReader(handle, start) if start else handle
+        try:
+            return _new_iso(fp), fp, start
+        except Exception as exc:  # noqa: BLE001 - pycdlib raises its own types
+            error = exc
+    handle.close()
+    raise DataDiscError(f"Système de fichiers du disque illisible : {error}") from error
+
+
+def _available_facades(iso):
+    found = []
+    for facade, test in (("rr_path", iso.has_rock_ridge), ("joliet_path", iso.has_joliet),
+                         ("udf_path", iso.has_udf)):
+        try:
+            if test():
+                found.append(facade)
+        except Exception:  # noqa: BLE001
+            pass
+    found.append("iso_path")
+    return found
 
 
 def _clean(name, facade):
-    """ISO 9660 names end with ';1' and may keep a trailing dot."""
+    """Drop the ';1' version that ISO 9660 and most Joliet names carry."""
+    if facade != "udf_path":
+        base, sep, version = name.rpartition(";")
+        if sep and base and version.isdigit():
+            name = base
     if facade == "iso_path":
-        name = name.split(";", 1)[0].rstrip(".")
+        name = name.rstrip(".")
     return name
 
 
+def _is_audio(path):
+    return os.path.splitext(path)[1].lower() in AUDIO_TYPES
+
+
 class DiscFiles:
-    """Open filesystem of the inserted data disc."""
+    """Open filesystem of the inserted data disc.
+
+    Every name tree the disc carries (Rock Ridge, Joliet, UDF, plain ISO 9660)
+    is listed and the one showing the most audio files is used: burning
+    software does not always fill them all.
+    """
 
     def __init__(self, device):
-        self.iso, self._handle, self.facade = _open_iso(device)
+        self.iso, self._handle, self.session = _open_iso(device)
+        self.facades = _available_facades(self.iso)
+        self.facade = self.facades[0]
+        self._files = None
+        self.problems = []
 
     def close(self):
         try:
@@ -88,25 +201,46 @@ class DiscFiles:
                 pass
         return label.strip("\x00 ") or None
 
-    def walk(self):
-        """[(path, size)] of every file on the disc, sorted by path."""
+    def _walk_facade(self, facade):
         files = []
-        for dirpath, _dirs, names in self.iso.walk(**{self.facade: "/"}):
+        for dirpath, _dirs, names in self.iso.walk(**{facade: "/"}):
             for raw in names:
-                name = _clean(raw, self.facade)
+                name = _clean(raw, facade)
                 path = (dirpath.rstrip("/") + "/" + raw)
                 try:
-                    record = self.iso.get_record(**{self.facade: path})
+                    record = self.iso.get_record(**{facade: path})
                     size = record.get_data_length()
-                except Exception:  # noqa: BLE001 - an odd entry is skipped
+                except Exception as exc:  # noqa: BLE001 - an odd entry is skipped
+                    if len(self.problems) < 5:
+                        self.problems.append(f"{facade} {path}: {exc}")
                     continue
                 display = (dirpath.rstrip("/") + "/" + name).lstrip("/")
-                files.append({"path": display, "iso_path": path, "size": size})
+                files.append({"path": display, "iso_path": path, "size": size,
+                              "facade": facade})
         files.sort(key=lambda f: f["path"].lower())
         return files
 
-    def open(self, iso_path):
-        return self.iso.open_file_from_iso(**{self.facade: iso_path})
+    def walk(self):
+        """[(path, size)] of every file on the disc, sorted by path."""
+        if self._files is not None:
+            return self._files
+        best = None
+        for facade in self.facades:
+            try:
+                files = self._walk_facade(facade)
+            except Exception as exc:  # noqa: BLE001 - try the next name tree
+                self.problems.append(f"{facade}: {exc}")
+                continue
+            score = (sum(1 for f in files if _is_audio(f["path"])), len(files))
+            if best is None or score > best[0]:
+                best = (score, facade, files)
+        if best is None:
+            raise DataDiscError("Aucune arborescence lisible sur le disque.")
+        _score, self.facade, self._files = best
+        return self._files
+
+    def open(self, iso_path, facade=None):
+        return self.iso.open_file_from_iso(**{facade or self.facade: iso_path})
 
 
 def audio_info(fileobj, ext):
@@ -186,8 +320,8 @@ def _bitrate_mode(info):
 def read_data_disc(device):
     """Describe the inserted data disc: label, audio files and their format."""
     with DiscFiles(device) as disc:
-        label = disc.volume_label()
         files = disc.walk()
+        label = disc.volume_label()
         audio = []
         extras = []
         started = time.monotonic()
@@ -198,7 +332,7 @@ def read_data_disc(device):
                             lossless=AUDIO_TYPES[ext] in LOSSLESS)
                 if len(audio) < MAX_ANALYSED and time.monotonic() - started < ANALYSE_SECONDS:
                     try:
-                        with disc.open(entry["iso_path"]) as handle:
+                        with disc.open(entry["iso_path"], entry["facade"]) as handle:
                             info = audio_info(handle, ext)
                     except Exception:  # noqa: BLE001 - keep the file, without details
                         info = None
@@ -207,12 +341,17 @@ def read_data_disc(device):
                 audio.append(item)
             elif ext in COPY_EXTRA:
                 extras.append(dict(entry, ext=ext))
+        facade, session, problems = disc.facade, disc.session, disc.problems
+        names = ", ".join(disc.facades)
     digest = hashlib.sha1(
         ("|".join([label or ""] + [f"{f['path']}:{f['size']}" for f in files]))
         .encode("utf-8")
     ).hexdigest()[:20]
     return {
         "kind": "data",
+        "filesystem": {"names": facade.replace("_path", ""), "session_start": session,
+                       "available": names, "problems": problems,
+                       "first_files": [f["path"] for f in files[:10]]},
         "disc_id": f"data-{digest}",
         "volume": label,
         "file_count": len(files),

@@ -187,7 +187,7 @@ class Ripper:
                         raise RuntimeError(f"Chemin refusé : {item['path']}")
                     os.makedirs(os.path.dirname(current), exist_ok=True)
                     self.status.update(message=f"Fichier {index}/{len(files)} : {parts[-1]}")
-                    with disc.open(item["iso_path"]) as source, open(current, "wb") as sink:
+                    with disc.open(item["iso_path"], item.get("facade")) as source, open(current, "wb") as sink:
                         while True:
                             if self._cancel.is_set():
                                 break
