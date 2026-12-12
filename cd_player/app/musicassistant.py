@@ -75,7 +75,7 @@ class MusicAssistant:
         return instances
 
     def players(self):
-        """[{id, name, available, powered, state}] of Music Assistant's players."""
+        """[{id, name, available, powered, power_control, state}] of MA's players."""
         result = []
         for player in self.command("players/all") or []:
             if not isinstance(player, dict) or not player.get("player_id"):
@@ -87,6 +87,7 @@ class MusicAssistant:
                 "name": player.get("name") or player.get("display_name") or player["player_id"],
                 "available": bool(player.get("available", True)),
                 "powered": player.get("powered"),
+                "power_control": player.get("power_control"),
                 "state": player.get("playback_state") or player.get("state"),
             })
         result.sort(key=lambda p: p["name"].lower())
@@ -109,8 +110,17 @@ class MusicAssistant:
 
 
 def player_is_on(player):
-    """True when the player can be reached and is not switched off.
+    """True only when Music Assistant says the player is on.
 
-    Players without power control report `powered` as None: count them as on.
+    `powered` is True when it is on. It is None when the state is unknown:
+    MA sends None for a player with power control whose power was never
+    read (a speaker behind a smart plug or an HA entity, say). Playing on
+    such a player switches it on, so unknown counts as off. A player with no
+    power control at all (power_control "none") is always reachable: on.
     """
-    return bool(player.get("available")) and player.get("powered") is not False
+    if not player.get("available"):
+        return False
+    powered = player.get("powered")
+    if powered is not None:
+        return bool(powered)
+    return player.get("power_control") == "none"

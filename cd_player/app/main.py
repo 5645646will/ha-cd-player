@@ -30,7 +30,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -1116,7 +1116,9 @@ def autoplay(disc_id):
             _autoplay_status.update(
                 at=time.time(), ok=None,
                 message=f"Lecture auto ignorée : {player['name']} est éteint.")
-            print(f"[CD Player] Autoplay skipped: {player['name']} is off.", flush=True)
+            print(f"[CD Player] Autoplay skipped: {player['name']} is off "
+                  f"(powered={player.get('powered')}, "
+                  f"power_control={player.get('power_control')}).", flush=True)
             return
         if disc_id.startswith("data-"):
             albums = [a["id"] for a in data_library(current_disc()).all_albums()]
@@ -1125,10 +1127,46 @@ def autoplay(disc_id):
         client.play_album(player_id, albums)
         _autoplay_status.update(at=time.time(), ok=True,
                                 message=f"Lecture lancée sur {player['name']}.")
-        print(f"[CD Player] Autoplay on {player['name']}.", flush=True)
+        print(f"[CD Player] Autoplay on {player['name']} "
+              f"(only if on: {bool(SETTINGS.get('autoplay_only_if_on'))}, "
+              f"powered={player.get('powered')}, "
+              f"power_control={player.get('power_control')}).", flush=True)
     except RuntimeError as exc:
         _autoplay_status.update(at=time.time(), ok=False, message=f"Lecture auto : {exc}")
         print(f"[CD Player] Autoplay failed: {exc}", flush=True)
+
+
+MA_ADDON_SLUG = "d5369777_music_assistant"  # the official Music Assistant add-on
+_ma_link = {}
+
+
+def music_assistant_link():
+    """Home Assistant path of Music Assistant's page (its add-on's Ingress panel).
+
+    The Supervisor's add-on list gives the exact slug (beta builds have their
+    own); when it cannot be read, the official add-on's slug is used.
+    """
+    if "path" in _ma_link:
+        return _ma_link["path"]
+    slug = MA_ADDON_SLUG
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if token:
+        request = urllib.request.Request("http://supervisor/addons",
+                                         headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                addons = (json.loads(response.read().decode("utf-8")).get("data") or {}) \
+                    .get("addons") or []
+            found = [a.get("slug") for a in addons
+                     if "music assistant" in str(a.get("name", "")).lower()
+                     or str(a.get("slug", "")).endswith("music_assistant")]
+            found = [f for f in found if f]
+            if found:
+                slug = MA_ADDON_SLUG if MA_ADDON_SLUG in found else found[0]
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+    _ma_link["path"] = f"/hassio/ingress/{slug}"
+    return _ma_link["path"]
 
 
 _sync_status = {"at": None, "ok": None, "message": "Pas encore de synchronisation."}
@@ -1291,7 +1329,8 @@ def disc_details(disc):
             "file_count": toc["file_count"], "tracks": [],
             "files": [dict({k: f.get(k) for k in keys},
                            title=(f.get("tags") or {}).get("title"),
-                           artist=(f.get("tags") or {}).get("artist"))
+                           artist=(f.get("tags") or {}).get("artist"),
+                           album=(f.get("tags") or {}).get("album"))
                       for f in toc["audio_files"]],
         }
     flags = toc.get("track_flags") or {}
@@ -1711,6 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/status", "/api/status/"):
             status = device_status()
             status["subsonic_port"] = SUBSONIC_PORT
+            status["music_assistant_link"] = music_assistant_link()
             status["subsonic_password_set"] = bool(OPTIONS.get("subsonic_password"))
             status["disc_store"] = discstore.usage()
             status["rip"] = dict(RIPPER.status, settings=rip_settings())
