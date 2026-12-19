@@ -11,6 +11,7 @@ os.environ.setdefault("OPTIONS_FILE", os.path.join(TMP, "missing.json"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "cd_player", "app"))
 import main  # noqa: E402
 import musicassistant  # noqa: E402
+import subsonic  # noqa: E402
 
 DISC = {"disc_id": "disc-two", "track_count": 2, "first_track": 1, "last_track": 2}
 
@@ -157,7 +158,9 @@ class RemoteTest(unittest.TestCase):
     def test_tracks_from_a_clicked_track(self):
         disc = {"disc_id": "abc", "toc": {"kind": "audio"},
                 "tracks": [{"number": n} for n in (1, 2, 3)]}
-        self.assertEqual(main.tracks_from(disc, 2), ["tr-abc-2", "tr-abc-3"])
+        ids = main.tracks_from(disc, 2)
+        self.assertEqual([subsonic.parse_track_id(i) for i in ids], [("abc", 2), ("abc", 3)])
+        self.assertTrue(ids[0].startswith("tr-abc~"))
         with self.assertRaises(ValueError):
             main.tracks_from(disc, 9)
         self.client.command = lambda command, **args: (
@@ -186,11 +189,14 @@ class RemoteTest(unittest.TestCase):
 
 class AutoplayTest(unittest.TestCase):
     def setUp(self):
-        self.saved = (main.music_assistant_client, dict(main.SETTINGS))
+        self.saved = (main.music_assistant_client, dict(main.SETTINGS), main.current_disc)
+        main.current_disc = lambda: {"disc_id": "disc-two", "toc": {"kind": "audio"},
+                                     "tracks": [{"number": 1}]}
         main.SETTINGS.update(autoplay=True, autoplay_player="salon", autoplay_only_if_on=True)
 
     def tearDown(self):
         main.music_assistant_client = self.saved[0]
+        main.current_disc = self.saved[2]
         main.SETTINGS.clear()
         main.SETTINGS.update(self.saved[1])
 
@@ -202,7 +208,7 @@ class AutoplayTest(unittest.TestCase):
 
     def test_plays_when_on(self):
         self.assertEqual(self.run_with({"available": True, "powered": True}),
-                         [("salon", ["al-disc-two"])])
+                         [("salon", [main.audio_library(main.current_disc()).album_id])])
 
     def test_player_without_power_control_counts_as_on(self):
         self.assertTrue(self.run_with({"available": True, "powered": None,

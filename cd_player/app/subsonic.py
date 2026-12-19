@@ -8,11 +8,15 @@ Only the calls a music player needs are implemented. Everything else that a
 client may call answers with an empty result, and unknown calls answer
 "not found" and are logged so missing ones show up in the add-on log.
 
-Ids: artist "ar-<disc>", album "al-<disc>", track "tr-<disc>-<n>".
+Ids: artist "ar-<disc>~<ed>", album "al-<disc>~<ed>", track "tr-<disc>~<ed>-<n>".
+<ed> is a short hash of the titles in use. Music Assistant only rereads an
+item it already has when its id changes, so choosing another edition (or
+typing titles in) gives the album new ids and the next sync replaces it.
 """
 
 import hashlib
 import hmac
+import json
 
 API_VERSION = "1.16.1"
 
@@ -66,8 +70,12 @@ class Library:
         self.disc_id = disc["disc_id"]
         self.album_meta = album_meta
         self.track_meta = track_meta
-        self.artist_id = f"ar-{self.disc_id}"
-        self.album_id = f"al-{self.disc_id}"
+        self.key = f"{self.disc_id}~{edition_tag(disc, album_meta, track_meta)}"
+        self.artist_id = f"ar-{self.key}"
+        self.album_id = f"al-{self.key}"
+
+    def track_id(self, number):
+        return f"tr-{self.key}-{number}"
 
     @property
     def artist_name(self):
@@ -110,7 +118,7 @@ class Library:
         meta = self.track_meta(track["number"])
         data_bytes = track["sectors"] * 2352
         return {
-            "id": f"tr-{self.disc_id}-{track['number']}",
+            "id": self.track_id(track["number"]),
             "parent": self.album_id,
             "isDir": False,
             "title": meta.get("title") or f"Piste {track['number']}",
@@ -148,21 +156,37 @@ class Library:
         return self.songs()
 
     def find_song(self, song_id):
-        prefix = f"tr-{self.disc_id}-"
-        if not song_id or not song_id.startswith(prefix):
+        parsed = parse_track_id(song_id)
+        if not parsed or parsed[0] != self.disc_id:
             return None
-        number = song_id[len(prefix):]
-        for track in self.disc["tracks"]:
-            if str(track["number"]) == number:
-                return track
-        return None
+        return next((t for t in self.disc["tracks"] if t["number"] == parsed[1]), None)
+
+
+def edition_tag(disc, album_meta, track_meta):
+    """Short hash of the album and track titles, part of every id."""
+    titles = [album_meta.get(k) for k in ("album", "artist", "date", "release_id")]
+    for track in disc["tracks"]:
+        meta = track_meta(track["number"]) or {}
+        titles.append([meta.get("title"), meta.get("artist")])
+    blob = json.dumps(titles, ensure_ascii=False).encode()
+    return hashlib.sha1(blob).hexdigest()[:8]
+
+
+def disc_of(item_id):
+    """'al-<disc>~<ed>' -> 'al-<disc>': the id without its edition tag."""
+    return (item_id or "").split("~", 1)[0]
 
 
 def parse_track_id(song_id):
-    """'tr-<disc>-<n>' -> (disc, n), or None. Disc ids may contain '-'."""
+    """'tr-<disc>~<ed>-<n>' -> (disc, n), or None. Disc ids may contain '-'.
+
+    The edition tag is ignored, so a track queued in Music Assistant before
+    the titles changed still plays.
+    """
     if not song_id or not song_id.startswith("tr-"):
         return None
     disc, _, number = song_id[3:].rpartition("-")
+    disc = disc_of(disc)
     if not disc or not number.isdigit():
         return None
     return disc, int(number)
