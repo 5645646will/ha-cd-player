@@ -92,6 +92,8 @@ class ParsingTests(unittest.TestCase):
     def test_track_id(self):
         self.assertEqual(subsonic.parse_track_id("tr-abc-123_-7"), ("abc-123_", 7))
         self.assertIsNone(subsonic.parse_track_id("al-abc"))
+        self.assertEqual(subsonic.parse_track_id("tr-abc-123_~0f1e2d3c-7"), ("abc-123_", 7))
+        self.assertEqual(subsonic.disc_of("al-abc-1~0f1e2d3c"), "al-abc-1")
 
     def test_auth(self):
         self.assertTrue(subsonic.check_auth({}, "", ""))
@@ -133,7 +135,9 @@ class ServerTest(unittest.TestCase):
 
 class SubsonicApiTests(ServerTest):
     def test_album_lists_tracks_with_titles(self):
-        album = self.api("getAlbum", id=f"al-{DISC}")["album"]
+        album_id = self.api("getAlbumList2", type="newest")["albumList2"]["album"][0]["id"]
+        self.assertTrue(album_id.startswith(f"al-{DISC}~"))
+        album = self.api("getAlbum", id=album_id)["album"]
         self.assertEqual(album["name"], "Album Test")
         self.assertEqual(album["year"], 1999)
         self.assertEqual([s["title"] for s in album["song"]], ["Première", "Deuxième"])
@@ -500,6 +504,20 @@ class EditionChoiceTests(unittest.TestCase):
         self.assertEqual(discstore.load_identity(DISC)["selected"], "rel-2")
         with self.assertRaises(RuntimeError):
             main.select_release("nope")
+
+    def test_new_edition_gets_new_ids_for_music_assistant(self):
+        # MA keeps an item it already has unless its id changes.
+        before = main.audio_library(main.disc_with_identity())
+        main.select_release("rel-2")
+        after = main.audio_library(main.current_disc())
+        self.assertNotEqual(before.album_id, after.album_id)
+        self.assertNotEqual(before.track_id(1), after.track_id(1))
+        self.assertEqual(after.album()["name"], "Réédition")
+        self.assertEqual(main.disc_album_ids(DISC), [after.album_id])
+        # A track queued before the change still plays this disc.
+        self.assertEqual(subsonic.parse_track_id(before.track_id(2)), (DISC, 2))
+        main.select_release("rel-1")
+        self.assertEqual(main.audio_library(main.current_disc()).album_id, before.album_id)
 
     def test_manual_entry_wins_and_survives_refresh(self):
         main.save_manual_entry({"artist": "Moi", "album": "Maison", "tracks": ["A", "B"]})

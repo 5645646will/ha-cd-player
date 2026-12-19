@@ -31,7 +31,7 @@ DEVICE = os.environ.get("CD_DEVICE", "/dev/sr0")
 PORT = int(os.environ.get("PORT", "8099"))
 SUBSONIC_PORT = int(os.environ.get("SUBSONIC_PORT", "4040"))
 INGRESS_PROXY_IP = "172.30.32.2"
-VERSION = "0.12.1"
+VERSION = "0.12.2"
 USER_AGENT = f"HA-CD-Player/{VERSION} (https://github.com/5645646will/ha-cd-player)"
 
 OPTIONS_FILE = os.environ.get("OPTIONS_FILE", "/data/options.json")
@@ -1228,11 +1228,16 @@ def music_assistant_client():
     return musicassistant.MusicAssistant(OPTIONS.get("music_assistant_url"), token)
 
 
+def audio_library(disc):
+    """Subsonic view of an audio CD with the titles in use."""
+    return subsonic.Library(disc, album_metadata(disc), lambda n: track_metadata(disc, n))
+
+
 def disc_album_ids(disc_id):
     """Subsonic album ids of the disc in the drive."""
     if disc_id.startswith("data-"):
         return [a["id"] for a in data_library(current_disc()).all_albums()]
-    return [f"al-{disc_id}"]
+    return [audio_library(current_disc()).album_id]
 
 
 def tracks_from(disc, value):
@@ -1254,7 +1259,8 @@ def tracks_from(disc, value):
     numbers = [t["number"] for t in disc["tracks"]]
     if value not in numbers:
         raise ValueError("piste inconnue")
-    return [f"tr-{disc_id}-{n}" for n in numbers[numbers.index(value):]]
+    library = audio_library(disc)
+    return [library.track_id(n) for n in numbers[numbers.index(value):]]
 
 
 def _find_player(client, player_id):
@@ -1731,9 +1737,7 @@ class SubsonicHandler(BaseHTTPRequestHandler):
             if is_data(disc):
                 library = data_library(disc)
             else:
-                library = subsonic.Library(
-                    disc, album_metadata(disc), lambda n: track_metadata(disc, n)
-                )
+                library = audio_library(disc)
         except RuntimeError:
             pass  # No disc: empty library.
         payload, failure = subsonic.answer(method, params, library)
@@ -1752,7 +1756,8 @@ class SubsonicHandler(BaseHTTPRequestHandler):
         cover = None
         if disc and is_data(disc):
             cover = data_cover(disc, item_id)
-        elif disc and item_id in (f"al-{disc['disc_id']}", f"ar-{disc['disc_id']}"):
+        elif disc and subsonic.disc_of(item_id) in (
+                f"al-{disc['disc_id']}", f"ar-{disc['disc_id']}"):
             cover = cover_art(disc)
         if not cover:
             self.send_error(404, "No cover art")

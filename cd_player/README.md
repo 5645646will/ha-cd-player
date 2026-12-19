@@ -4,7 +4,7 @@ Home Assistant add-on for USB audio CD playback and FLAC ripping.
 
 ## Current status
 
-Version 0.12.1 makes the inserted CD a source in Music Assistant:
+Version 0.12.2 makes the inserted CD a source in Music Assistant:
 
 - Detects the disc, reads its table of contents and identifies it with MusicBrainz.
 - Runs a small Open Subsonic server on port 4040 (local network only) that
@@ -107,6 +107,11 @@ have the add-on start that sync when a disc goes in or out, create a
 long-lived token in Music Assistant (**Settings → Profile**) and paste it in
 the `music_assistant_token` option. Without a token, press **Mettre à jour
 Music Assistant** on the add-on page, or sync the provider in Music Assistant.
+
+The same sync runs when you pick another edition or type titles in. Music
+Assistant does not reread an album it already has, so the album and track ids
+carry a short tag of the titles in use (`al-<disc>~<tag>`): new titles give a
+new album in Music Assistant, and the old one is removed by the sync.
 
 ## Ripping
 
